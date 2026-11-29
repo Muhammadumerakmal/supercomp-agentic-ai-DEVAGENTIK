@@ -1,10 +1,11 @@
-"""Stage 2 policy-first agent.
+"""Kinara Store agent entry point backed by the official OpenAI Agents SDK.
 
-The public entry point remains run(case, tools, model). The model is accepted
-for interface compatibility but is never called. Python verifies identity,
-ownership, policy, intent, writes, escalation, and the final reply. Only
-agent.actions executes mutating tools, and only after a pure decision has been
-approved by live policy.
+The public entry point remains run(case, tools, model). When the supplied model
+is configured for the competition gateway, the official Agents SDK orchestrates
+the agent and its function tools through agent.sdk_agent. Python still verifies
+identity, ownership, live policy, writes, escalation and the final reply. The
+deterministic Stage 2 path remains available when no usable model credentials
+are present, so local practice never needs to contact an external provider.
 """
 
 from __future__ import annotations
@@ -14,23 +15,53 @@ from typing import Any
 from . import actions
 from . import decisions
 from . import reply as reply_module
+from . import sdk_agent
 from .context import FINAL_RESPONSE_RESERVE_SECONDS, TIME_LIMIT_ERROR, CaseContext
 from .decisions import Decision
 from .intent import Intent, analyze
 from .policy import PolicyError, load_policy
 
 
-def run(case: dict[str, Any], tools: Any, model: Any) -> dict[str, Any]:
-    """Called once for every customer turn. The model is never consulted.
+_PLACEHOLDER_MARKERS = (
+    "your-model-key-here", "your key", "placeholder", "changeme", "dummy",
+)
 
-    Store reads and audited writes are executed through CaseContext. Only a
-    verified decision from agent.decisions can open the write gate.
+
+def _model_is_usable(model: Any) -> bool:
+    """True only when the supplied gateway client has real endpoint credentials."""
+
+    url = str(getattr(model, "url", "") or "")
+    name = str(getattr(model, "name", "") or "")
+    key = str(getattr(model, "key", "") or "").strip().lower()
+    if not (url and name and key):
+        return False
+    return not any(marker in key for marker in _PLACEHOLDER_MARKERS)
+
+
+def run(case: dict[str, Any], tools: Any, model: Any) -> dict[str, Any]:
+    """Called once for every customer turn.
+
+    When model credentials are present, the official Agents SDK owns the tool
+    conversation. Without credentials, a deterministic policy-first path keeps
+    local practice available without contacting an external provider.
     """
 
     ctx = CaseContext(case, tools, model, allow_writes=True)
 
     try:
         intent = analyze(ctx)
+
+        if _model_is_usable(model):
+            try:
+                sdk_response = sdk_agent.execute(ctx, intent, model)
+                if sdk_response is not None:
+                    return reply_module.validate_response(sdk_response)
+            except Exception:
+                # Reads can be safely repeated by the policy-first path. Once a
+                # write has been attempted, never repeat it with a fallback.
+                if ctx.ledger.writes:
+                    return reply_module.busy(ctx.language)
+
         return _dispatch(ctx, intent)
     except Exception:
         return _safe_fallback(ctx.language)

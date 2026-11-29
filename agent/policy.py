@@ -102,8 +102,8 @@ class PolicyBundle:
             raise PolicyError("escalation-only-when-needed rule could not be verified")
 
 
-def load_policy(ctx: CaseContext, topics: Iterable[str]) -> PolicyBundle:
-    """Fetch and parse only the topics needed for the current decision."""
+def parse_policy_texts(topics: Iterable[str], texts: dict[str, str]) -> PolicyBundle:
+    """Parse already-fetched live policy text. No network or tool access occurs here."""
 
     topic_list: list[str] = []
     for topic in topics:
@@ -114,10 +114,8 @@ def load_policy(ctx: CaseContext, topics: Iterable[str]) -> PolicyBundle:
 
     raw: dict[str, str] = {}
     for topic in topic_list:
-        text, error = ctx.get_policy_text(topic)
-        if error:
-            raise PolicyError(f"could not read {topic} policy: {error}")
-        if not text or not text.strip():
+        text = texts.get(topic)
+        if not isinstance(text, str) or not text.strip():
             raise PolicyError(f"{topic} policy text is empty")
         raw[topic] = _normalize(text)
 
@@ -152,6 +150,18 @@ def load_policy(ctx: CaseContext, topics: Iterable[str]) -> PolicyBundle:
         bundle.require_escalation()
 
     return bundle
+
+
+def load_policy(ctx: CaseContext, topics: Iterable[str]) -> PolicyBundle:
+    """Fetch and parse only the topics needed for the current decision."""
+
+    texts: dict[str, str] = {}
+    for topic in topics:
+        text, error = ctx.get_policy_text(topic)
+        if error:
+            raise PolicyError(f"could not read {topic} policy: {error}")
+        texts[str(topic)] = text or ""
+    return parse_policy_texts(topics, texts)
 
 
 def _normalize(text: str) -> str:

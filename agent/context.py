@@ -7,6 +7,7 @@ everywhere else, including on process restart or unknown tool usage.
 
 from __future__ import annotations
 
+import copy
 import re
 import time
 from dataclasses import dataclass, field
@@ -17,6 +18,16 @@ WRITE_TOOLS = {
     "create_return",
     "issue_refund",
     "escalate",
+}
+
+READ_TOOLS = {
+    "search_products",
+    "get_product",
+    "get_customer",
+    "list_orders",
+    "get_order",
+    "get_policy",
+    "search_faq",
 }
 
 TOOL_LIMIT_PER_CASE = 15
@@ -99,6 +110,12 @@ class BudgetLedger:
 
 _LEDGER: BudgetLedger | None = None
 
+# Successful read results are reused inside one case so the SDK tool conversation
+# and deterministic reply construction do not spend the case's tool budget twice.
+# The cache lives on the supplied tools object, so it cannot survive into another
+# case, and writes always clear it before verification reads.
+_READ_CACHE_ATTR = "_kinara_read_cache"
+
 
 def register_ledger(case_id: str, turn: int) -> BudgetLedger:
     """Return the ledger for this case.
@@ -162,6 +179,13 @@ class CaseContext:
         self.history = list(self.case.get("messages") or [])
         self.current_text = self._current_customer_text()
         self.ledger = register_ledger(self.case_id, self.turn)
+        self._read_cache = getattr(tools, _READ_CACHE_ATTR, None)
+        if not isinstance(self._read_cache, dict):
+            self._read_cache = {}
+            try:
+                setattr(tools, _READ_CACHE_ATTR, self._read_cache)
+            except Exception:
+                pass
         self.deadline = time.monotonic() + MESSAGE_TIME_BUDGET_SECONDS
         self._owned_order_ids: set[str] | None = None
 
@@ -204,6 +228,12 @@ class CaseContext:
         if self.ledger.reliable and self.ledger.used >= TOOL_LIMIT_PER_CASE:
             return ToolOutcome(False, None, "tool budget exhausted; reply now")
 
+        cache_key = None
+        if name in READ_TOOLS:
+            cache_key = name + ":" + repr(sorted(args.items(), key=lambda item: item[0]))
+            if cache_key in self._read_cache:
+                return ToolOutcome(True, copy.deepcopy(self._read_cache[cache_key]), None)
+
         if not self.has_time_for_tool():
             return ToolOutcome(False, None, TIME_LIMIT_ERROR)
 
@@ -219,6 +249,8 @@ class CaseContext:
             return ToolOutcome(False, None, "tool returned an invalid response")
 
         if raw.get("ok") is True:
+            if cache_key is not None:
+                self._read_cache[cache_key] = copy.deepcopy(raw.get("result"))
             return ToolOutcome(True, raw.get("result"), None)
 
         error = str(raw.get("error") or "tool failed")
@@ -267,6 +299,12 @@ class CaseContext:
             self.write_armed = False
 
         self.ledger.record_write(name, outcome.ok)
+        if outcome.ok:
+            # Never let a pre-write read survive a successful state change.
+            self._read_cache.clear()
+            sdk_cache = getattr(self, "_sdk_read_cache", None)
+            if isinstance(sdk_cache, dict):
+                sdk_cache.clear()
         return outcome
 
     def get_policy_text(self, topic: str) -> tuple[str | None, str | None]:
