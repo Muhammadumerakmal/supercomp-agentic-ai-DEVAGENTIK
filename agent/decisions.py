@@ -228,6 +228,7 @@ def _refundable_amount(order: Mapping[str, Any]) -> int:
     return max(0, paid - already)
 
 
+# Reserved for Stage 2 decision paths. Stage 1 handles delay-refund denials in main.
 def decide_delay_refund(intent: Intent, policy: PolicyBundle) -> Decision:
     if intent.delivery_delay and intent.wants_refund is True:
         return Decision("deny", facts={"reason": "delay"})
@@ -359,6 +360,33 @@ def _product_class_matches(
                 word in haystack for word in ("bag", "backpack", "sleeve")
             )
         return "bag" in haystack
+
+    # Guide-level domains and the concrete appliance types named in the guide.
+    electronic_categories = {
+        "smartphones", "laptops", "earbuds", "headphones", "speakers",
+        "smartwatches", "watches", "power-banks", "phone-accessories",
+        "laptop-accessories",
+    }
+    if hint == "electronics":
+        return category in electronic_categories
+    if hint == "kitchen appliance":
+        return category == "kitchen"
+    if hint == "home appliance":
+        return category == "home"
+    if hint in {"air fryer", "toaster", "microwave"}:
+        return category == "kitchen" and hint in haystack
+    if hint in {"iron", "washing machine", "refrigerator"}:
+        return category == "home" and hint in haystack
+    if hint == "phone":
+        return category == "smartphones"
+    if hint == "phone case":
+        return category == "phone-accessories" and "case" in haystack
+    if hint == "cable":
+        return category == "phone-accessories" and "cable" in haystack
+    if hint == "laptop accessory":
+        return category == "laptop-accessories"
+    if hint in {"mouse", "keyboard"}:
+        return category == "laptop-accessories" and hint in haystack
     return True
 
 

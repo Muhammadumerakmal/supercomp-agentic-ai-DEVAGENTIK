@@ -42,6 +42,11 @@ PRODUCT_WORDS = (
     "mouse", "keyboard", "budget", "under", "below", "compatible",
     "compatibility", " replacement for", "keep it dry", "mujhe chahiye",
     "suggest karo", "kya lein", "konsa", "kaunsa",
+    # Official SuperComp 2026 guide product domains and their concrete items.
+    "electronic", "electronics", "gadget", "gadgets", "kitchen appliance",
+    "home appliance", "washing machine", "refrigerator", "fridge", "microwave",
+    "iron", "toaster", "air fryer", "airfryer", "phone case", "smartphone",
+    "laptop stand", "cooling pad",
 )
 PRIVACY_WORDS = (
     "email", "phone", "number", "address", "personal data", "private",
@@ -57,9 +62,9 @@ OWN_PROFILE_WORDS = (
 )
 PROFILE_FIELD_WORDS = {
     "email": ("email", "e mail"),
-    "phone": ("phone", "mobile"),
+    "phone": ("phone", "mobile", "phone number"),
     "address": ("address", "location"),
-    "name": ("my name",),
+    "name": ("my name", "name"),
     "member_since": ("member since", "membership date"),
 }
 POLICY_WORDS = (
@@ -155,8 +160,22 @@ ITEM_HINTS: tuple[tuple[tuple[str, ...], str], ...] = (
     (("speaker",), "speaker"),
     (("watch", "smartwatch"), "watch"),
     (("charger",), "charger"),
+    # Specific compound hints must precede their shorter parent words.
+    (("phone case",), "phone case"),
+    (("cooling pad", "laptop stand"), "laptop accessory"),
+    (("kitchen appliance",), "kitchen appliance"),
+    (("home appliance",), "home appliance"),
+    (("electronic gadget", "electronics"), "electronics"),
+    (("washing machine", "washer"), "washing machine"),
+    (("refrigerator", "fridge"), "refrigerator"),
+    (("microwave",), "microwave"),
+    (("steam iron", "iron"), "iron"),
+    (("toaster",), "toaster"),
+    (("cable",), "cable"),
+    (("mouse",), "mouse"),
+    (("keyboard",), "keyboard"),
     (("laptop",), "laptop"),
-    (("phone", "mobile"), "phone"),
+    (("phone", "mobile", "smartphone"), "phone"),
 )
 PRODUCT_STOPWORDS = {
     "a", "an", "the", "and", "or", "for", "with", "that", "this", "which",
@@ -303,6 +322,12 @@ def _profile_fields(value: str) -> list[str]:
         for name, phrases in PROFILE_FIELD_WORDS.items()
         if _has_any(value, phrases)
     ]
+    # "email address" should not count as requesting physical address.
+    if "email" in fields and "address" in fields:
+        if re.search(r"\bemail\s+address\b", value):
+            # Only keep address if user also asked for physical/postal/location address.
+            if not _has_any(value, ("postal address", "home address", "shipping address", "my address", "location")):
+                fields = [f for f in fields if f != "address"]
     if fields:
         return fields
     return ["name", "email", "phone", "address", "member_since"]
@@ -430,6 +455,8 @@ def _analyze_cancellation(
             intent.order_id = offer_id
         return
 
+    has_cancel_action = _has_cancel_action(value)
+
     if offer_id is not None:
         if order_ids and order_ids[0] != offer_id:
             intent.cancel_ambiguous = True
@@ -439,7 +466,11 @@ def _analyze_cancellation(
             intent.cancel_ambiguous = True
             intent.cancel_target_reason = "generic_affirmation"
             return
-        if _explicit_whole_cancel(value):
+        if has_cancel_action and (
+            _explicit_whole_cancel(value)
+            or (len(order_ids) == 1 and order_ids[0] == offer_id)
+            or (intent.cancel_last and not order_ids)
+        ):
             intent.order_id = offer_id
             intent.cancel_authorized = True
             intent.cancel_target_reason = "bound_offer"
@@ -448,13 +479,15 @@ def _analyze_cancellation(
         intent.cancel_target_reason = "offer_not_explicitly_confirmed"
         return
 
-    if len(order_ids) == 1 and _has_cancel_action(value):
+    # A direct cancellation request that names exactly one order is explicit
+    # consent. Partial-item requests and generic confirmations are still gated.
+    if has_cancel_action and len(order_ids) == 1 and not has_partial:
         intent.order_id = order_ids[0]
         intent.cancel_authorized = True
         intent.cancel_target_reason = "direct_named_order"
         return
 
-    if intent.cancel_last and not order_ids:
+    if has_cancel_action and intent.cancel_last and not order_ids and not has_partial:
         intent.cancel_authorized = True
         intent.cancel_target_reason = "last_owned_order_request"
         return
@@ -647,6 +680,7 @@ def analyze(ctx: CaseContext) -> Intent:
 
     # Multiple valid order candidates must never be silently reduced to the first.
     if len(order_ids) > 1:
+        # Multiple order IDs in order-specific requests must be clarified.
         intent.primary_intent = "clarify_order"
         return intent
 

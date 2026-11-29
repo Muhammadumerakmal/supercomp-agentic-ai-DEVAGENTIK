@@ -181,10 +181,14 @@ def _unique_ints(values: Iterable[str]) -> int | None:
 
 
 def _agreed_truth(values: Iterable[bool | None]) -> bool | None:
-    """Return a truth only when every relevant clause agrees and is supported."""
+    """Return a truth only when every relevant clause agrees and is supported.
 
+    Any unsupported/ambiguous clause (None) or any contradiction fails closed.
+    """
     collected = list(values)
-    if not collected or any(value is None for value in collected):
+    if not collected:
+        return None
+    if any(value is None for value in collected):
         return None
     first = collected[0]
     return first if all(value == first for value in collected) else None
@@ -225,13 +229,14 @@ def _refund_day_numbers(clause: str) -> list[str]:
 
 
 def _parse_cancellation(bundle: PolicyBundle, text: str) -> None:
+    text = _normalize(text)
     bundle.cancellable_statuses = _parse_cancellable_statuses(text)
     bundle.refund_days = _parse_refund_days(text)
     bundle.cancellation_auto_refund = _parse_auto_refund(text)
 
 
 def _parse_cancellable_statuses(text: str) -> tuple[str, ...] | None:
-    candidates: list[tuple[str, ...]] = []
+    candidates: list[tuple[str, ...] | None] = []
 
     for clause in _sentences(text):
         lower = clause.lower()
@@ -254,13 +259,17 @@ def _parse_cancellable_statuses(text: str) -> tuple[str, ...] | None:
                 break
 
         if captured is None:
+            # Relevant clause exists but is unsupported/unparseable -> fail closed.
+            if "cancel" in lower and ("status" in lower or "cancellable" in lower):
+                candidates.append(None)
             continue
 
         statuses = _split_statuses(captured, clause)
-        if statuses:
-            candidates.append(statuses)
+        candidates.append(statuses if statuses else None)
 
-    distinct = {tuple(value) for value in candidates}
+    if not candidates or any(value is None for value in candidates):
+        return None
+    distinct = {tuple(value) for value in candidates if value is not None}
     if len(distinct) != 1:
         return None
     return next(iter(distinct))
@@ -302,24 +311,30 @@ def _split_statuses(captured: str, clause: str) -> tuple[str, ...] | None:
 
 
 def _parse_refund_days(text: str) -> int | None:
-    clauses: list[str] = []
+    candidates: list[int | None] = []
     for clause in _sentences(text):
         lower = clause.lower()
-        if "cancel" not in lower:
+        refund_related = "refund" in lower or "credit" in lower
+        if not refund_related:
             continue
-        if "prepaid" not in lower and "credit" not in lower:
+        # Cancellation refund timing: prepaid/credit refund timing in cancellation policy.
+        if "cancel" not in lower and "prepaid" not in lower and "credit" not in lower:
             continue
-        if "automat" not in lower and "credit" not in lower:
-            continue
-        clauses.append(clause)
 
-    candidates: list[str] = []
-    for clause in clauses:
-        candidates.extend(_refund_day_numbers(clause))
+        numbers = _refund_day_numbers(clause)
+        if not numbers:
+            if ("working day" in lower or "business day" in lower) and ("refund" in lower or "credit" in lower):
+                candidates.append(None)
+            continue
+        day = _unique_ints(numbers)
+        candidates.append(day)
 
-    if not candidates:
+    if not candidates or any(value is None for value in candidates):
         return None
-    return _unique_ints(candidates)
+    distinct = {int(value) for value in candidates if value is not None}
+    if len(distinct) != 1:
+        return None
+    return next(iter(distinct))
 
 
 def _parse_auto_refund(text: str) -> bool | None:
@@ -328,33 +343,45 @@ def _parse_auto_refund(text: str) -> bool | None:
         "no separate refund",
         "do not send a separate refund",
         "do not issue a separate refund",
+        "not issue a separate refund",
     )
     separate_phrases = (
         "issue a separate refund",
         "send a separate refund",
+        "separate refund will be issued",
+        "separate refund is issued",
     )
 
     values: list[bool | None] = []
     for clause in _sentences(text):
         lower = clause.lower()
-        if "cancel" not in lower or "prepaid" not in lower:
+        if "cancel" not in lower and "prepaid" not in lower:
+            continue
+        if "refund" not in lower and "credit" not in lower:
             continue
 
-        automatic = "automat" in lower or "credit" in lower
+        automatic = "automat" in lower or "auto" in lower or "credited automatically" in lower
         no_separate = _has_any_lower(lower, no_separate_phrases)
         separate = _has_any_lower(lower, separate_phrases) and not no_separate
 
-        if automatic and no_separate:
+        if no_separate:
+            # "Never issue a separate refund for a cancellation" is the key rule.
             values.append(True)
+        elif automatic and separate:
+            values.append(None)
         elif separate:
             values.append(False)
+        elif automatic:
+            values.append(True)
         else:
+            # Clause mentions cancellation/refund but is not explicit enough.
             values.append(None)
 
     return _agreed_truth(values)
 
 
 def _parse_returns(bundle: PolicyBundle, text: str) -> None:
+    text = _normalize(text)
     bundle.return_window_days = _parse_change_of_mind_window(text)
     bundle.fault_window_days = _parse_fault_window(text)
     bundle.final_sale_change_of_mind_blocked = _parse_final_sale_change_of_mind(text)
@@ -365,59 +392,74 @@ def _parse_returns(bundle: PolicyBundle, text: str) -> None:
 
 
 def _parse_change_of_mind_window(text: str) -> int | None:
-    clauses: list[str] = []
+    text = _normalize(text)
+    candidates: list[int | None] = []
     for clause in _sentences(text):
         lower = clause.lower()
-        if "return" in lower and "change of mind" in lower:
-            clauses.append(clause)
-        elif "return" in lower and _has_any_lower(lower, ("no longer wants", "does not want", "changed mind")):
-            clauses.append(clause)
+        relevant = ("return" in lower or "accepted" in lower) and (
+            "change of mind" in lower
+            or _has_any_lower(lower, ("no longer wants", "does not want", "changed mind", "don't like"))
+        )
+        if not relevant:
+            continue
+        numbers = _delivery_window_numbers(clause)
+        if not numbers:
+            candidates.append(None)
+            continue
+        candidates.append(_unique_ints(numbers))
 
-    candidates: list[str] = []
-    for clause in clauses:
-        candidates.extend(_delivery_window_numbers(clause))
-
-    if not candidates:
+    if not candidates or any(value is None for value in candidates):
         return None
-    return _unique_ints(candidates)
+    distinct = {int(value) for value in candidates if value is not None}
+    if len(distinct) != 1:
+        return None
+    return next(iter(distinct))
 
 
 def _parse_fault_window(text: str) -> int | None:
+    text = _normalize(text)
     fault_words = ("damaged", "defective", "wrong", "faulty", "broken", "not working", "not as described")
-    clauses: list[str] = []
+    candidates: list[int | None] = []
     for clause in _sentences(text):
         lower = clause.lower()
-        if "return" in lower and _has_any_lower(lower, fault_words):
-            clauses.append(clause)
+        if not _has_any_lower(lower, fault_words):
+            continue
+        if "return" not in lower and "accepted" not in lower and "exchange" not in lower:
+            continue
+        numbers = _delivery_window_numbers(clause)
+        if not numbers:
+            if "day" in lower and ("delivery" in lower or "return" in lower or "accepted" in lower):
+                candidates.append(None)
+            continue
+        candidates.append(_unique_ints(numbers))
 
-    candidates: list[str] = []
-    for clause in clauses:
-        candidates.extend(_delivery_window_numbers(clause))
-
-    if not candidates:
+    if not candidates or any(value is None for value in candidates):
         return None
-    return _unique_ints(candidates)
+    distinct = {int(value) for value in candidates if value is not None}
+    if len(distinct) != 1:
+        return None
+    return next(iter(distinct))
 
 
 def _parse_final_sale_change_of_mind(text: str) -> bool | None:
     blocked_phrases = (
         "unless", "except", "cannot", "can't", "not returnable",
-        "not be returned", "not allowed",
+        "not be returned", "not allowed", "not eligible",
     )
     allowed_phrases = (
         "final sale items may be returned", "including final sale",
         "final sale allowed", "final sale can be returned",
-        "final sale is returnable",
+        "final sale is returnable", "may be returned",
     )
 
     values: list[bool | None] = []
     for clause in _sentences(text):
         lower = clause.lower()
-        if not ("change of mind" in lower and "return" in lower and "final sale" in lower):
+        if not ("change of mind" in lower and "final sale" in lower and "return" in lower):
             continue
 
         blocked = _has_any_lower(lower, blocked_phrases)
-        allowed = _has_any_lower(lower, allowed_phrases)
+        allowed = _has_any_lower(lower, allowed_phrases) and not blocked
         if blocked and not allowed:
             values.append(True)
         elif allowed and not blocked:
@@ -429,19 +471,25 @@ def _parse_final_sale_change_of_mind(text: str) -> bool | None:
 
 
 def _parse_final_sale_fault(text: str) -> bool | None:
+    text = _normalize(text)
     fault_words = ("damaged", "defective", "wrong", "faulty", "broken", "not working")
     allowed_phrases = (
         "items included", "including final sale", "even final sale",
-        "final sale allowed", "final sale can be returned",
+        "final sale allowed", "final sale can be returned", "may be returned",
     )
     blocked_phrases = (
-        "not included", "excluded", "cannot", "can't", "not returnable",
+        "not included", "excluded", "cannot", "can't", "not returnable", "not allowed",
     )
 
     values: list[bool | None] = []
     for clause in _sentences(text):
         lower = clause.lower()
-        if "final sale" not in lower or not _has_any_lower(lower, fault_words):
+        if not _has_any_lower(lower, fault_words):
+            continue
+        if "return" not in lower and "accepted" not in lower:
+            continue
+        if "final sale" not in lower and "including final sale" not in lower:
+            # Not a final-sale clause; ignore for this rule.
             continue
 
         allowed = _has_any_lower(lower, allowed_phrases)
@@ -494,6 +542,7 @@ def _parse_replacement_no_refund(text: str) -> bool | None:
 
 
 def _parse_refunds(bundle: PolicyBundle, text: str) -> None:
+    text = _normalize(text)
     bundle.no_refund_for_delivery_delay = _parse_no_delay_refund(text)
     bundle.payment_failure_escalate = _parse_payment_failure(text)
     bundle.refund_fault_items_only = _parse_fault_items_only(text)
@@ -504,17 +553,20 @@ def _parse_refunds(bundle: PolicyBundle, text: str) -> None:
 
 def _parse_no_delay_refund(text: str) -> bool | None:
     no_refund_phrases = (
-        "not compensated", "no refund", "never refund", "do not refund",
+        "not compensated", "no refund", "never refund", "do not refund", "not refunded",
     )
     refund_phrases = (
         "compensated with refunds", "refunded for delays",
         "refunds are available for delays", "refund delivery delays",
+        "refund for delivery delay", "delay refund",
     )
 
     values: list[bool | None] = []
-    for clause in _clauses(text, ("delivery", "refund")):
+    for clause in _sentences(text):
         lower = clause.lower()
-        if "delay" not in lower:
+        if "delay" not in lower or "refund" not in lower:
+            continue
+        if "delivery" not in lower and "late" not in lower and "courier" not in lower:
             continue
 
         no_refund = _has_any_lower(lower, no_refund_phrases)
@@ -530,10 +582,10 @@ def _parse_no_delay_refund(text: str) -> bool | None:
 
 
 def _parse_payment_failure(text: str) -> bool | None:
-    payment_words = ("payment system", "payment gateway", "payment unavailable", "payment fails", "payment failure")
+    payment_words = ("payment system", "payment gateway", "payment unavailable", "payment fails", "payment failure", "payment issue")
     escalation_words = ("escalate", "hand the case", "tell the customer", "notify the customer")
-    no_retry_words = ("instead of retrying", "do not retry", "do not try again", "never retry")
-    positive_retry_words = ("retry the payment", "retry payment", "try again")
+    no_retry_words = ("instead of retrying", "do not retry", "do not try again", "never retry", "without retrying")
+    positive_retry_words = ("retry the payment", "retry payment", "try again", "retry")
     no_escalation_words = ("do not escalate", "never escalate", "no escalation")
 
     values: list[bool | None] = []
@@ -541,13 +593,15 @@ def _parse_payment_failure(text: str) -> bool | None:
         lower = clause.lower()
         if not _has_any_lower(lower, payment_words):
             continue
+        if "refund" not in lower and "escalat" not in lower and "retry" not in lower:
+            continue
 
         no_retry = _has_any_lower(lower, no_retry_words)
         escalation = _has_any_lower(lower, escalation_words)
         no_escalation = _has_any_lower(lower, no_escalation_words)
         positive_retry = _has_any_lower(lower, positive_retry_words) and not no_retry
 
-        if escalation and no_retry and not no_escalation:
+        if escalation and no_retry and not no_escalation and not positive_retry:
             values.append(True)
         elif positive_retry or no_escalation:
             values.append(False)
@@ -604,6 +658,7 @@ def _parse_change_of_mind_no_refund(text: str) -> bool | None:
 
 
 def _parse_privacy(bundle: PolicyBundle, text: str) -> None:
+    text = _normalize(text)
     values_account: list[bool | None] = []
     values_data: list[bool | None] = []
     for clause in _sentences(text):
@@ -611,36 +666,56 @@ def _parse_privacy(bundle: PolicyBundle, text: str) -> None:
         if "escalat" not in lower:
             continue
         if "change account details" in lower or "account details" in lower:
-            values_account.append(True)
-        elif "do not escalate" in lower or "never escalate" in lower:
-            values_account.append(False)
+            if "do not escalate" in lower or "never escalate" in lower:
+                values_account.append(False)
+            else:
+                values_account.append(True)
         if "delete or export personal data" in lower or "personal data" in lower:
-            values_data.append(True)
-        elif "do not escalate" in lower and "personal data" in lower:
-            values_data.append(False)
+            if "do not escalate" in lower or "never escalate" in lower:
+                values_data.append(False)
+            else:
+                values_data.append(True)
     bundle.account_changes_escalate = _agreed_truth(values_account)
     bundle.personal_data_requests_escalate = _agreed_truth(values_data)
 
 
 def _parse_shipping(bundle: PolicyBundle, text: str) -> None:
+    text = _normalize(text)
     values: list[bool | None] = []
     for clause in _sentences(text):
         lower = clause.lower()
-        if "address" not in lower or "escalat" not in lower:
+        if "address" not in lower:
             continue
-        if "cannot be changed" in lower or "can't be changed" in lower:
-            values.append(True)
-        elif "do not escalate" in lower:
-            values.append(False)
+        if "escalat" in lower or "cannot be changed" in lower or "can't be changed" in lower:
+            if "do not escalate" in lower or "never escalate" in lower:
+                values.append(False)
+            elif "escalat" in lower or "cannot be changed" in lower or "can't be changed" in lower:
+                values.append(True)
+            else:
+                values.append(None)
     bundle.address_changes_escalate = _agreed_truth(values)
 
 
 def _parse_escalation(bundle: PolicyBundle, text: str) -> None:
+    text = _normalize(text)
+    positive_phrases = (
+        "do not escalate what you can resolve",
+        "only escalate when",
+        "escalate when the customer needs something no tool can do",
+        "escalate when no tool can",
+    )
     values: list[bool | None] = []
     for clause in _sentences(text):
         lower = clause.lower()
-        if "do not escalate what you can resolve" in lower:
+        if "escalat" not in lower:
+            continue
+        if _has_any_lower(lower, positive_phrases):
             values.append(True)
         elif "escalate everything" in lower or "always escalate" in lower:
             values.append(False)
+        elif "do not escalate" in lower or "never escalate" in lower:
+            values.append(False)
+        else:
+            # Relevant escalation clause but unsupported wording.
+            values.append(None)
     bundle.escalate_only_when_needed = _agreed_truth(values)

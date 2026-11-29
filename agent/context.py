@@ -27,6 +27,7 @@ TOOL_LIMIT_ERROR = "tool call limit reached for this case; reply now"
 # cannot interrupt a synchronous call already in flight.
 MESSAGE_TIME_BUDGET_SECONDS = 50.0
 MIN_TOOL_TIME_SECONDS = 5.0
+FINAL_RESPONSE_RESERVE_SECONDS = 1.5
 TIME_LIMIT_ERROR = "execution time budget exhausted; reply now"
 
 # A compound return+refund is the only supported two-write action. All other
@@ -82,7 +83,7 @@ class BudgetLedger:
     used: int = 0
     last_turn: int = 0
     exhausted: bool = False
-    writes: int = 0
+    writes: int = 0  # reserved for Stage 2 write accounting; Stage 1 keeps writes blocked
     write_log: list[dict[str, Any]] = field(default_factory=list)
 
     def record_call(self) -> None:
@@ -177,6 +178,14 @@ class CaseContext:
     def remaining_seconds(self) -> float:
         return self.deadline - time.monotonic()
 
+    def has_time_for_tool(self, reserve: float = FINAL_RESPONSE_RESERVE_SECONDS) -> bool:
+        """Return True only when a new tool call leaves time for a safe reply.
+
+        This is a preflight guard. It cannot interrupt a synchronous tool call
+        already in progress; tools.py owns the per-call timeout behavior.
+        """
+        return self.remaining_seconds() >= (MIN_TOOL_TIME_SECONDS + max(0.0, reserve))
+
     def call_tool(self, name: str, args: dict[str, Any] | None = None) -> ToolOutcome:
         """Call tools.call() and normalize its actual response shape.
 
@@ -195,7 +204,7 @@ class CaseContext:
         if self.ledger.reliable and self.ledger.used >= TOOL_LIMIT_PER_CASE:
             return ToolOutcome(False, None, "tool budget exhausted; reply now")
 
-        if self.remaining_seconds() < MIN_TOOL_TIME_SECONDS:
+        if not self.has_time_for_tool():
             return ToolOutcome(False, None, TIME_LIMIT_ERROR)
 
         try:
@@ -346,18 +355,63 @@ class CaseContext:
         return self._owned_order_ids
 
 
+def _looks_like_non_order_number(text: str, candidate: str) -> bool:
+    """Reject obvious date/year/price/quantity/phone-like numbers when ambiguous."""
+    value = str(text or "")
+    cand = str(candidate or "")
+    if not cand.isdigit():
+        return True
+
+    # Explicit date patterns around the candidate.
+    if re.search(rf"\b{re.escape(cand)}[-/]\d{{1,2}}(?:[-/]\d{{1,2}})?\b", value):
+        return True
+    if re.search(rf"\b\d{{1,2}}[-/]{re.escape(cand)}(?:[-/]\d{{1,2}})?\b", value):
+        return True
+    if re.search(rf"\b\d{{4}}[-/]\d{{1,2}}[-/]{re.escape(cand)}\b", value):
+        return True
+
+    # Phone-like or long numeric strings should not become order IDs.
+    if re.search(rf"(?<!\d)[+()]?\d*{re.escape(cand)}\d{{3,}}(?!\d)", value):
+        return True
+    # Currency/price/quantity cues near number.
+    if re.search(rf"(?:rs\.?|pkr|rupees|price|cost|qty|quantity|x)\s*{re.escape(cand)}\b", value, re.I):
+        return True
+    if re.search(rf"\b{re.escape(cand)}\s*(?:rs\.?|pkr|rupees|pcs|pieces|units?)\b", value, re.I):
+        return True
+
+    # Common year mentions are not order IDs unless validated as owned.
+    if len(cand) == 4 and cand.startswith("20"):
+        if re.search(rf"\b(?:in|since|year|saal)\s+{re.escape(cand)}\b", value, re.I):
+            return True
+    return False
+
+
 def collect_order_candidates(ctx: CaseContext) -> list[str]:
     """Collect valid order targets without inventing IDs from random numbers."""
-
     ids = find_order_ids(ctx.current_text)
     if ids:
-        return ids
+        owned = ctx.owned_order_ids()
+        filtered: list[str] = []
+        for oid in ids:
+            if owned and oid in owned:
+                filtered.append(oid)
+                continue
+            if _looks_like_non_order_number(ctx.current_text, oid):
+                # Keep only if it is a known owned order; otherwise ignore.
+                if owned and oid in owned:
+                    filtered.append(oid)
+                continue
+            filtered.append(oid)
+        # If all explicit refs were obviously non-order numbers and none owned, ignore.
+        return filtered
 
     bare = BARE_ORDER_ID_RE.match(ctx.current_text)
     if bare is None:
         return []
 
     candidate = bare.group(1)
+    if _looks_like_non_order_number(ctx.current_text, candidate):
+        return []
     if candidate in ctx.owned_order_ids():
         return [candidate]
     return []

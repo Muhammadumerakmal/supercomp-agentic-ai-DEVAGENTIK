@@ -438,6 +438,15 @@ def escalation_unavailable_reply(language: str = "en") -> dict[str, Any]:
     return make_response(text, language=language)
 
 
+def write_unavailable_reply(language: str = "en") -> dict[str, Any]:
+    """Stage 1 read-only guard: no store write action is executed."""
+    if is_roman_urdu(language):
+        text = "Main is waqt account mein koi change safely nahi kar sakta. Main aapko policy aur order details bata sakta hoon."
+    else:
+        text = "I can't safely make changes to your account right now. I can explain the policy and your order details."
+    return make_response(text, language=language)
+
+
 def product_reply(
     products: list[str],
     language: str = "en",

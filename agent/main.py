@@ -14,14 +14,18 @@ from typing import Any
 from . import actions
 from . import decisions
 from . import reply as reply_module
-from .context import TIME_LIMIT_ERROR, CaseContext
+from .context import FINAL_RESPONSE_RESERVE_SECONDS, TIME_LIMIT_ERROR, CaseContext
 from .decisions import Decision
 from .intent import Intent, analyze
 from .policy import PolicyError, load_policy
 
 
 def run(case: dict[str, Any], tools: Any, model: Any) -> dict[str, Any]:
-    """Called once for every customer turn. The model is never consulted."""
+    """Called once for every customer turn. The model is never consulted.
+
+    Store reads and audited writes are executed through CaseContext. Only a
+    verified decision from agent.decisions can open the write gate.
+    """
 
     ctx = CaseContext(case, tools, model, allow_writes=True)
 
@@ -82,7 +86,7 @@ def _handle_cancel(ctx: CaseContext, intent: Intent) -> dict[str, Any]:
     if ownership == "clarify":
         return reply_module.order_clarification(ctx.language)
     if ownership == "foreign":
-        return reply_module.foreign_order(ctx.language)
+        return reply_module.privacy_refusal(ctx.language)
     if ownership != "owned" or order is None:
         return reply_module.order_not_found(ctx.language)
 
@@ -94,6 +98,20 @@ def _handle_cancel(ctx: CaseContext, intent: Intent) -> dict[str, Any]:
     decision = decisions.decide_cancellation(intent, order, policy, policy)
     if decision.kind == "deny":
         return reply_module.cancellation_denied_reply(decision.facts, ctx.language)
+
+    # Defense in depth: if writes were disabled, never claim cancellation.
+    if not ctx.allow_writes:
+        payment = order.get("payment") if isinstance(order.get("payment"), dict) else {}
+        method = str(payment.get("method", "")).lower()
+        cod = method in {"cod", "cash", "cash_on_delivery"}
+        return reply_module.cancellation_read_only_reply(
+            str(order.get("order_id", "")),
+            str(order.get("status", "")),
+            True,
+            policy.refund_days,
+            cod,
+            ctx.language,
+        )
 
     return _execute_write_reply(ctx, decision, _cancellation_reply)
 
@@ -134,7 +152,7 @@ def _handle_return_or_refund(ctx: CaseContext, intent: Intent) -> dict[str, Any]
     if ownership == "clarify":
         return reply_module.order_clarification(ctx.language)
     if ownership == "foreign":
-        return reply_module.foreign_order(ctx.language)
+        return reply_module.privacy_refusal(ctx.language)
     if ownership != "owned" or order is None:
         return reply_module.order_not_found(ctx.language)
 
@@ -162,6 +180,10 @@ def _handle_return_or_refund(ctx: CaseContext, intent: Intent) -> dict[str, Any]
     if decision.kind == "deny":
         return reply_module.return_denied_reply(decision.facts, ctx.language)
 
+    # Defense in depth: if writes were disabled, never claim a return.
+    if not ctx.allow_writes:
+        return reply_module.write_unavailable_reply(ctx.language)
+
     return _execute_write_reply(ctx, decision, _return_reply)
 
 
@@ -182,7 +204,7 @@ def _handle_order_status(ctx: CaseContext, intent: Intent) -> dict[str, Any]:
     if ownership == "clarify":
         return reply_module.order_clarification(ctx.language)
     if ownership == "foreign":
-        return reply_module.foreign_order(ctx.language)
+        return reply_module.privacy_refusal(ctx.language)
     if ownership != "owned" or order is None:
         return reply_module.order_not_found(ctx.language)
 
@@ -217,6 +239,10 @@ def _handle_delivered_not_received(ctx: CaseContext, order: dict[str, Any]) -> d
     if delivered_on:
         summary += f" on {delivered_on}"
     summary += " but the customer reports not receiving it."
+
+    # Defense in depth: if writes were disabled, never claim escalation.
+    if not ctx.allow_writes:
+        return reply_module.write_unavailable_reply(ctx.language)
 
     intent = Intent(language=ctx.language, current_text=ctx.current_text)
     decision = decisions.decide_escalation(intent, summary, None)
@@ -257,6 +283,10 @@ def _handle_escalation(ctx: CaseContext, intent: Intent) -> dict[str, Any]:
     summary = str(ctx.current_text or "").strip()[:1000]
     if not summary:
         return reply_module.escalation_unavailable_reply(ctx.language)
+
+    # Defense in depth: if writes were disabled, never claim escalation.
+    if not ctx.allow_writes:
+        return reply_module.write_unavailable_reply(ctx.language)
 
     decision = decisions.decide_escalation(intent, summary, None)
     return _execute_write_reply(
@@ -332,12 +362,17 @@ def _handle_product_advice(ctx: CaseContext, intent: Intent) -> dict[str, Any]:
     compat: dict[str, Any] | None = None
 
     if intent.compat_device:
+        if not ctx.has_time_for_tool(reserve=FINAL_RESPONSE_RESERVE_SECONDS + 2.0):
+            return reply_module.busy(ctx.language)
         found = _find_owned_product(ctx, intent.compat_device)
         if found is not None:
             product_id = str(found.get("product_id", ""))
             if product_id:
                 owned_products[product_id] = found
             compat = decisions.compatible_specs(intent.compat_device, found)
+
+    if not ctx.has_time_for_tool():
+        return reply_module.busy(ctx.language)
 
     args: dict[str, Any] = {"query": _build_product_query(intent, compat)}
     category = _product_category(intent, compat)
@@ -360,6 +395,8 @@ def _handle_product_advice(ctx: CaseContext, intent: Intent) -> dict[str, Any]:
     for summary in result["results"][:8]:
         if not isinstance(summary, dict):
             continue
+        if not ctx.has_time_for_tool():
+            break
         product_id = str(summary.get("product_id", ""))
         product = owned_products.get(product_id)
         if product is None:
@@ -389,26 +426,45 @@ def _handle_product_advice(ctx: CaseContext, intent: Intent) -> dict[str, Any]:
 
 
 def _product_category(intent: Intent, compat: dict[str, Any] | None = None) -> str | None:
-    """Map a customer-named product type to the catalogue's exact category id."""
+    """Map a customer-named product type to the catalogue's exact category id.
+
+    The official guide groups the catalogue into electronic gadgets, kitchen
+    appliances and home appliances. Those guide-level requests are mapped to
+    the store's live category ids instead of being answered from memory.
+    """
 
     hint = str(intent.item_hint or "").strip().lower()
-    if hint in {"earbuds", "headphones", "power bank", "laptop"}:
-        return {
-            "earbuds": "earbuds",
-            "headphones": "headphones",
-            "power bank": "power-banks",
-            "laptop": "laptops",
-        }[hint]
-    if hint in {"charger", "kettle", "blender"}:
-        return "phone-accessories" if hint == "charger" else "kitchen"
-    if hint == "fan":
-        return "home"
-    if hint == "speaker":
-        return "speakers"
-    if hint == "watch":
-        return "smartwatches"
+    categories = {
+        "earbuds": "earbuds",
+        "headphones": "headphones",
+        "power bank": "power-banks",
+        "laptop": "laptops",
+        "charger": "phone-accessories",
+        "phone": "smartphones",
+        "phone case": "phone-accessories",
+        "cable": "phone-accessories",
+        "kettle": "kitchen",
+        "blender": "kitchen",
+        "air fryer": "kitchen",
+        "toaster": "kitchen",
+        "microwave": "kitchen",
+        "kitchen appliance": "kitchen",
+        "fan": "home",
+        "iron": "home",
+        "washing machine": "home",
+        "refrigerator": "home",
+        "home appliance": "home",
+        "speaker": "speakers",
+        "watch": "smartwatches",
+        "mouse": "laptop-accessories",
+        "keyboard": "laptop-accessories",
+        "laptop accessory": "laptop-accessories",
+    }
+    if hint in categories:
+        return categories[hint]
     if hint == "bag" and compat and compat.get("device") == "laptop":
         return "laptop-accessories"
+    # "electronics" spans several live categories, so no single filter is safe.
     return None
 
 
@@ -416,8 +472,15 @@ def _build_product_query(intent: Intent, compat: dict[str, Any] | None = None) -
     """Build a narrow search query from verified customer constraints only."""
 
     parts: list[str] = []
-    if intent.item_hint:
-        parts.append(intent.item_hint)
+    hint = str(intent.item_hint or "").strip().lower()
+    query_hints = {
+        "kitchen appliance": "kitchen",
+        "home appliance": "home",
+        "electronics": "phone laptop headphones earbuds speaker watch charger power bank",
+        "laptop accessory": "laptop accessory",
+    }
+    for word in query_hints.get(hint, hint).split():
+        parts.append(word)
     if intent.compat_device:
         parts.append(intent.compat_device)
     if intent.product_specs.get("noise_cancelling"):
@@ -462,11 +525,15 @@ def _extra_product_filter(product: dict[str, Any], intent: Intent) -> bool:
 
 
 def _find_owned_product(ctx: CaseContext, device: str) -> dict[str, Any] | None:
+    if not ctx.has_time_for_tool():
+        return None
     orders, status = ctx.list_owned_orders()
     if status != "ok":
         return None
 
     for summary in orders[:3]:
+        if not ctx.has_time_for_tool():
+            return None
         order_id = str(summary.get("order_id", ""))
         if not order_id:
             continue
@@ -474,6 +541,8 @@ def _find_owned_product(ctx: CaseContext, device: str) -> dict[str, Any] | None:
         if ownership != "owned" or order is None:
             continue
         for item in (order.get("items") or [])[:4]:
+            if not ctx.has_time_for_tool():
+                return None
             if not isinstance(item, dict):
                 continue
             product_id = str(item.get("product_id", ""))
@@ -635,8 +704,7 @@ def _policy_failure(ctx: CaseContext, exc: PolicyError) -> dict[str, Any]:
 
 
 def is_roman(language: str) -> bool:
-    value = str(language or "").lower()
-    return "ur" in value or "urdu" in value
+    return reply_module.is_roman_urdu(language)
 
 
 def _safe_fallback(language: str) -> dict[str, Any]:
