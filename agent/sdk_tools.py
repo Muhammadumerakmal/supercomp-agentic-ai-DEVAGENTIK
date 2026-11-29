@@ -38,6 +38,7 @@ class StoreRuntime:
     products: list[str] = field(default_factory=list)
     product_details: dict[str, dict[str, Any]] = field(default_factory=dict)
     write_actions: int = 0
+    write_attempted: bool = False
     last_write: str | None = None
     records: dict[str, Any] = field(default_factory=dict)
 
@@ -149,17 +150,48 @@ def _write_slot(runtime: StoreRuntime) -> dict[str, Any] | None:
     return None
 
 
-def _execute(runtime: StoreRuntime, decision: Any, name: str) -> dict[str, Any]:
-    result = actions.execute(runtime.context, decision)
-    if not result.ok:
-        return _error(result.error or f"{name} could not be completed")
+def _record_write(runtime: StoreRuntime, name: str, facts: dict[str, Any]) -> None:
     runtime.write_actions += 1
     runtime.last_write = name
-    runtime.records["last_write"] = {"tool": name, "facts": dict(decision.facts)}
+    runtime.records["last_write"] = {"tool": name, "facts": dict(facts)}
     cache = getattr(runtime.context, "_sdk_read_cache", None)
     if isinstance(cache, dict):
         cache.clear()
-    return _ok(decision.facts)
+
+
+def _execute(runtime: StoreRuntime, decision: Any, name: str) -> dict[str, Any]:
+    runtime.write_attempted = True
+    result = actions.execute(runtime.context, decision)
+    if result.ok:
+        _record_write(runtime, name, decision.facts)
+        return _ok(decision.facts)
+
+    # A return can open before the refund hits a payment outage. The policy says
+    # tell the customer and escalate instead of retrying, so Python does that
+    # follow-up write itself before the model writes its final reply.
+    if actions.is_payment_outage(result.error) and any(o.ok for o in result.outcomes):
+        policy, error = _policy(runtime, ("escalation",))
+        if error is None:
+            item_name = str(decision.facts.get("item_name") or "item")
+            amount = decision.facts.get("amount")
+            summary = (
+                f"Order {decision.facts.get('order_id', '')}: a return was opened for "
+                f"{item_name}, but the payment system could not issue the refund"
+            )
+            summary += f" of {amount}." if amount is not None else "."
+            escalation = decisions.decide_escalation(runtime.auth, summary, policy)
+            escalated = actions.execute(runtime.context, escalation)
+            if escalated.ok:
+                _record_write(runtime, "escalate", escalation.facts)
+                data = dict(decision.facts)
+                data["refund_unavailable"] = True
+                data["escalated"] = True
+                # Keep the verified facts so sdk_agent can write the reply itself;
+                # the model must not be allowed to claim a refund succeeded here.
+                runtime.records["refund_unavailable"] = dict(data)
+                return _ok(data)
+
+    return _error(result.error or f"{name} could not be completed")
 
 
 @function_tool(strict_mode=False)

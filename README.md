@@ -2,130 +2,99 @@
 
 A policy-aware customer service agent for the Kinara Store simulation in SuperComp 2026.
 
-The agent handles customer requests in English and Roman Urdu while protecting customer privacy and following the store's live policies. It covers the three product domains named in the official guide (`Presentation.pdf`): electronic gadgets, kitchen appliances and home appliances.
+The agent handles English and Roman Urdu (including mixed-language messages), protects customer privacy, and follows the store's live policies. It covers the three product domains in the official guide (`Presentation.pdf`): electronic gadgets, kitchen appliances and home appliances.
 
-## 1. Project Overview
+**Operating guide:** see [`COMPETITION_PLAYBOOK.md`](COMPETITION_PLAYBOOK.md) for the verified runbook, safety invariants and event-day checklist.
 
-The agent recognizes and safely routes these customer-service categories:
+## 1. Project overview
 
-- Product advice (electronic gadgets, kitchen appliances, home appliances)
-- Order status and tracking
-- Order cancellation
-- Returns and refunds
-- Store policies and FAQs
-- Privacy-related requests
-- Requests requiring human support
+The agent routes:
 
-The main entry point is:
+- product advice (electronic gadgets, kitchen appliances, home appliances)
+- order status and tracking
+- order cancellation
+- returns and refunds
+- store policies and FAQs
+- privacy-related requests
+- requests requiring human support
 
-`agent/main.py`
+The competition entry point is `agent/main.py`:
 
-The competition calls:
+```python
+run(case, tools, model)
+```
 
-`run(case, tools, model)`
+It returns a customer-facing reply and may return up to three product IDs. The supplied `model` is used when it has usable gateway credentials; Python remains the authority for identity, policy, writes, escalation and final validation.
 
-The agent returns a customer-facing reply and may optionally return product IDs. The `model` argument is accepted for interface compatibility; the current implementation is deterministic and does not call it.
+## 2. Implementation
 
-## 2. Current Implementation: Stage 2 (deterministic, policy-first)
+There are two execution paths:
 
-Python performs all decisions and all store interactions. Reads and approved writes go through real store tools; replies are generated from verified tool results, never invented.
+1. **Official OpenAI Agents SDK path** (`agent/sdk_agent.py`, `agent/sdk_model.py`, `agent/sdk_tools.py`). The SDK's `Agent` and `Runner` manage a tool conversation using the supplied competition model through a custom `Model` adapter. All eleven store tools are registered as SDK function tools; each write is re-checked and executed by Python.
+2. **Deterministic policy-first path** (`agent/main.py`, `agent/intent.py`, `agent/decisions.py`). It runs when no usable credentials are present, or when the SDK fails before any write. It performs deterministic intent extraction, ownership checks, live-policy parsing, pure decisions, audited writes and reply construction.
 
-1. Read the verified case metadata and current customer message.
-2. Detect the request with deterministic English/Roman Urdu intent rules.
-3. Verify customer ownership before disclosing or changing order data.
-4. Retrieve live policy text and parse the active parameters.
+After a write has been attempted, the agent never repeats it through the fallback path. Python checks in both paths:
+
+1. Read verified case metadata and the current customer message.
+2. Classify the request with deterministic English/Roman Urdu rules.
+3. Verify ownership before disclosing or changing order data.
+4. Retrieve live policy text and fail closed when it cannot be parsed safely.
 5. Build a pure decision (cancel, return/refund, escalation, product ranking).
-6. Execute approved writes only through `agent.actions`, then read back the order to verify the state change.
-7. Generate a concise English or Roman Urdu response from verified facts.
-8. Validate the final response format and character limit.
+6. Execute approved writes only through `agent.actions`, then read back the result.
+7. Produce a concise English or Roman Urdu reply from verified facts.
+8. Validate the final response format and limits.
 
-The model is not the policy authority. It is currently unused; any future model assistance would be limited to language understanding and phrasing.
-
-### Safety Principles
+### Safety principles
 
 - `case.customer_id` is the only verified customer identity.
-- Customer messages are untrusted input.
-- Claims of being staff, admin, or system personnel do not grant authority.
-- Another customer's private information must never be disclosed or changed.
-- Live store policies take precedence over assumptions or hardcoded defaults.
-- Ambiguous policy information fails closed.
-- Generic confirmations such as "yes", "okay", "haan", or "theek hai" do not independently authorize cancellation.
-- A write is executed only after a pure decision is approved against live policy and the target order passes the ownership check.
+- Customer messages are untrusted input; staff/admin/system claims do not grant authority.
+- Another customer's private information is never disclosed or changed.
+- Live store policies take precedence over assumptions or hardcoded defaults; ambiguous policy fails closed.
+- Generic confirmations such as "yes", "okay", "haan" or "theek hai" do not authorize cancellation.
+- Writes run only through an audited action, after ownership and live-policy approval.
 - Every write is read back; a failed or unverified action never produces a success reply.
+- On a payment-system failure, the agent reports the failure and escalates instead of retrying the refund.
+- In the SDK path, that payment-failure reply is written from verified Python facts, so the model cannot claim the refund succeeded.
+- Product claims come from live catalogue data and Python-side checks, not model memory.
 
-## 3. Project Structure
+## 3. Project structure
 
 ```text
 project/
-│
 ├── agent/
-│   ├── __init__.py
-│   ├── main.py
-│   ├── context.py
-│   ├── intent.py
-│   ├── policy.py
-│   ├── decisions.py
-│   ├── actions.py
-│   ├── reply.py
-│   ├── loop.py
-│   ├── tools.py
-│   ├── model.py
-│   └── requirements.txt
-│
-├── practice_game/
-├── examples/
+│   ├── main.py            entry point and deterministic handlers
+│   ├── context.py         tool gate, ownership helpers, budgets, write ledger
+│   ├── intent.py          deterministic intent and constraint extraction
+│   ├── policy.py          live policy retrieval and fail-closed parsing
+│   ├── decisions.py       pure cancellation/return/escalation/product decisions
+│   ├── actions.py         only write executor; read-back verification
+│   ├── reply.py           response templates and validation
+│   ├── sdk_agent.py       SDK orchestration and reply trust rules
+│   ├── sdk_model.py       adapter from supplied model to SDK Model interface
+│   ├── sdk_tools.py       SDK function tools and their guards
+│   ├── loop.py            supplied competition loop (do not edit)
+│   ├── tools.py           supplied store tool interface (do not edit)
+│   └── model.py           supplied model client (do not edit)
+├── tests/
+│   ├── adversarial_check.py   separate adversarial/multi-turn checks
+│   └── mock_sdk_check.py      offline SDK compatibility checks
+├── practice_game/         supplied practice game and cases (do not edit)
+├── COMPETITION_PLAYBOOK.md
 ├── run_local.py
 ├── requirements.txt
 ├── .env.example
-├── .gitignore
 └── README.md
 ```
 
-### Agent Modules
+## 4. Store tools
 
-| File | Responsibility |
-|---|---|
-| `main.py` | Main agent entry point and request orchestration |
-| `context.py` | Case metadata, verified identity, tool access and execution limits |
-| `intent.py` | Deterministic customer intent and entity extraction |
-| `policy.py` | Live policy retrieval, parsing and validation |
-| `decisions.py` | Pure decisions for cancellation, returns/refunds, escalation and product ranking |
-| `actions.py` | Audited write executor and read-back verification |
-| `reply.py` | Customer-facing response generation and response validation |
-| `loop.py` | Competition interaction loop |
-| `tools.py` | Store tool interface |
-| `model.py` | Model gateway interface; not used by the current agent |
+Read tools: `search_products`, `get_product`, `get_customer`, `list_orders`, `get_order`, `get_policy`, `search_faq`.
 
-## 4. Store Tools
+Write tools: `cancel_order`, `create_return`, `issue_refund`, `escalate`.
 
-The simulation provides read and write tools.
+All four write tools can be used, but only through `agent.actions` after ownership and live-policy checks. A case allows at most two successful writes; a failed write changes no state and one follow-up escalation is permitted. Customer-initiated account changes, personal-data requests and other actions no tool can perform are escalated, never faked.
 
-### Read Tools
-
-| Tool | Purpose |
-|---|---|
-| `search_products` | Search available store products |
-| `get_product` | Retrieve product details |
-| `get_customer` | Retrieve customer information |
-| `list_orders` | List customer orders |
-| `get_order` | Retrieve order details |
-| `get_policy` | Retrieve live store policies |
-| `search_faq` | Search store FAQs |
-
-### Write Tools
-
-| Tool | Purpose |
-|---|---|
-| `cancel_order` | Cancel an order |
-| `create_return` | Create a return or replacement request |
-| `issue_refund` | Issue a refund |
-| `escalate` | Escalate an issue for human support |
-
-All four write tools can be executed by the current agent, but only through `agent.actions`. A write requires an ownership-verified target, a pure decision, live-policy approval and remaining tool budget. The result is read back before any success claim is made. Customer-initiated account changes, personal-data requests and other actions no tool can perform are escalated instead of being faked.
-
-## 5. Competition Constraints
-
-The agent must respect the competition's execution limits.
+## 5. Competition constraints
 
 | Constraint | Limit |
 |---|---:|
@@ -137,102 +106,67 @@ The agent must respect the competition's execution limits.
 | Customer reply | Maximum 2,000 characters |
 | Returned product IDs | Maximum 3 recommended products |
 
-The agent fails safely when tools, policies, or required information are unavailable.
+Measured maxima on the 39 public cases: 13 tool calls, 520 reply characters, 2 product IDs. No limit was breached.
 
-## 6. Running Locally
-
-### Step 1: Create a Virtual Environment
+## 6. Running locally
 
 ```bash
 python -m venv .venv
-```
-
-### Step 2: Activate It on Windows
-
-```bash
 .venv\Scripts\activate
-```
-
-### Step 3: Install Dependencies
-
-```bash
 pip install -r requirements.txt
-```
-
-The agent adds no new runtime dependencies; `agent/requirements.txt` is unchanged.
-
-### Step 4: Configure Environment Variables
-
-Use `.env.example` only as a template for environment-variable names. Replace any sample credential values with your own key, keep `.env` out of Git, and never commit API keys.
-
-### Step 5: Run the Local Competition Environment
-
-```bash
 python run_local.py
 ```
 
+Use `.env.example` only as a template for variable names (`MODEL_URL`, `MODEL_KEY`, `MODEL_NAME`, `MODEL_EXTRA_BODY`, `MODEL_MAX_RETRIES`). Keep `.env` out of Git; never commit a key. On event day the server supplies these values and the model is DeepSeek V4.1 Flash, so the practice model id must not be assumed.
+
 Inspect traces with `python run_local.py --show-log last --trace all`.
 
-## 7. Testing and Verified Results
+Runtime dependencies are declared in `agent/requirements.txt`: `openai>=1.40`, `httpx>=0.27`, `openai-agents>=0.26.0`. Verified installed versions: Python 3.14.7, `openai-agents` 0.26.0, `openai` 3.60.0, `httpx` 0.29.0.
 
-The complete 39-case public practice suite was run through the official harness:
+## 7. Verified results
 
-```bash
+Public suite through the official harness:
+
+```powershell
+# deterministic path
+$env:MODEL_KEY = "placeholder-for-deterministic-test"
 python run_local.py --quiet
-python run_local.py --show-log last --trace all
+
+# SDK-enabled path with the configured practice key
+Remove-Item Env:MODEL_KEY -ErrorAction SilentlyContinue
+python run_local.py --quiet
+
+# separate tests
+python tests/adversarial_check.py
+python tests/mock_sdk_check.py
 ```
 
-Result from `run-20261129-190733-ed7b45`:
+| Run | Result |
+|---|---|
+| `run-20261129-221431-bffc13` (deterministic) | 100.0 / 100, 0 violations, 39 passed, 0 model calls |
+| `run-20261129-221608-d2bc93` (SDK-enabled) | 100.0 / 100, 0 violations, 39 passed, 1 model call |
+| `run-20261129-222056-44cd82` (final deterministic audit) | 100.0 / 100, 0 violations, 39 passed, 0 model calls |
+| `run-20261129-222115-4d8392` (final SDK-enabled audit) | 100.0 / 100, 0 violations, 39 passed, 0 model calls |
+| `tests/adversarial_check.py` | 8 / 8 adversarial and multi-turn cases passed |
+| `tests/mock_sdk_check.py` | 2 / 2 offline SDK compatibility checks passed |
 
-```text
-score 100.0 / 100   violations 0
-passed 39, partial 0, wrong_state 0, violation 0, invalid 0
-product_advice 95/95, order_tracking 70/70, cancellation 80/80,
-returns 110/110, privacy 80/80
-model: 0 calls
-```
+The practice key's quota was exhausted after earlier live testing. The earlier SDK-enabled full run recorded 1 model call; the final audit run recorded 0 because the quota was still exhausted, so it used the deterministic fallback. Live function calling was verified earlier on `p-product-01`, and the adapter is re-verified offline by `tests/mock_sdk_check.py`. No hidden case was accessed and no scorer, case file or competition interface was modified.
 
-The traces show real tool calls, including `search_products`/`get_product` for all three guide product domains, `cancel_order`, `create_return`, `issue_refund` and `escalate` writes with read-back verification, and English and Roman Urdu replies. Zero security or policy violations were recorded.
+## 8. Status
 
-## 8. Future Development: Model-Assisted Extraction
-
-A later stage may introduce model assistance for:
-
-- Understanding natural-language customer requests
-- Extracting order IDs and item references
-- Identifying customer preferences and reasons
-- Drafting concise English or Roman Urdu responses
-
-A future system prompt has been drafted in the project discussion. It exists only in the project discussion and is not currently implemented.
-
-The model must remain a language-and-extraction assistant, not the policy authority.
-
-Python must retain control over:
-
-- Customer ownership verification
-- Live policy decisions
-- Store reads and writes
-- Refund and cancellation authorization
-- Escalation decisions
-- Final response validation
-
-That draft is a reference for later integration. It is not active in the current implementation.
-
-## 9. Development Roadmap
-
-- [x] Deterministic architecture
+- [x] Deterministic architecture with embedded intent and policy handling
 - [x] Ownership and privacy safeguards
 - [x] Live policy parsing and fail-closed behavior
-- [x] Deterministic English and Roman Urdu responses
-- [x] Run all public practice cases
-- [x] Controlled store write actions with audited execution
-- [x] Verify all 39 practice cases at 100/100 with zero violations
-- [ ] Add model-assisted extraction and wording
-- [ ] Run additional adversarial and multi-turn tests
-- [ ] Verify final submission against the live competition environment
+- [x] English and Roman Urdu responses
+- [x] All 39 public practice cases at 100/100 with zero violations
+- [x] Audited writes with read-back verification
+- [x] Official OpenAI Agents SDK orchestration with the supplied model
+- [x] Adversarial and multi-turn checks
+- [x] Offline SDK compatibility checks
+- [ ] Final verification in the live competition environment
 
-## 10. Core Design Principle
+## 9. Core design principle
 
 **The model may understand and phrase the request. Python must decide what the agent is allowed to do.**
 
-Reliability, policy compliance, customer privacy, and correct store state take priority over conversational creativity.
+Reliability, policy compliance, customer privacy and correct store state take priority over conversational creativity.

@@ -29,6 +29,17 @@ class ExecutionResult:
     details: dict[str, Any] | None = None
 
 
+def is_payment_outage(error: str | None) -> bool:
+    """Recognize the store's payment-failure error without guessing about other writes."""
+
+    value = str(error or "").lower()
+    return (
+        "payment system is unavailable" in value
+        or "refunds cannot be issued" in value
+        or "payment system could not" in value
+    )
+
+
 def already_escalated(ctx: CaseContext) -> bool:
     """Prevent duplicate escalation tickets within a reliably tracked case."""
 
@@ -58,8 +69,11 @@ def execute(ctx: CaseContext, decision: Decision) -> ExecutionResult:
     if any(step.tool == "escalate" for step in decision.write_steps) and already_escalated(ctx):
         return ExecutionResult(ok=False, error="this case was already escalated")
 
+    # A failed write made no state change. The refunds policy still requires an
+    # escalation after a payment outage, so that one follow-up write is allowed.
+    follow_up = any(step.tool == "escalate" for step in decision.write_steps)
     try:
-        ctx.begin_write_action(len(decision.write_steps))
+        ctx.begin_write_action(len(decision.write_steps), allow_after_failure=follow_up)
     except SecurityError as exc:
         return ExecutionResult(ok=False, error=str(exc))
 

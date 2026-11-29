@@ -410,6 +410,30 @@ def return_denied_reply(facts: dict[str, Any], language: str = "en") -> dict[str
     return make_response(text, language=language)
 
 
+def refund_unavailable_reply(facts: dict[str, Any], language: str = "en") -> dict[str, Any]:
+    """Report an opened return whose refund could not be processed, with escalation."""
+
+    item_name = str(facts.get("item_name") or "item").strip()
+    amount = facts.get("amount")
+
+    if is_roman_urdu(language):
+        text = f"Maine {item_name} ka return khol diya hai."
+        if amount is not None:
+            text += f" {amount} ka refund payment system ki wajah se abhi nahi ho paya."
+        else:
+            text += " Refund payment system ki wajah se abhi nahi ho paya."
+        text += " Maine ye masla team ko bhej diya hai; woh follow up karenge."
+    else:
+        text = f"I've opened the return for the {item_name}."
+        if amount is not None:
+            text += f" The payment system could not process the {amount} refund right now."
+        else:
+            text += " The payment system could not process the refund right now."
+        text += " I've escalated this to our team, who will follow up."
+
+    return make_response(text, language=language)
+
+
 def refund_policy_denied_reply(text: str, language: str = "en") -> dict[str, Any]:
     clean = re.sub(r"\s+", " ", str(text or "")).strip()
     if not clean:

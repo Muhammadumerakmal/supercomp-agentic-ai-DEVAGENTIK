@@ -43,9 +43,11 @@ TIME_LIMIT_ERROR = "execution time budget exhausted; reply now"
 
 # A compound return+refund is the only supported two-write action. All other
 # decisions may perform at most one write, and a case may perform at most two
-# writes in total.
+# successful writes in total. One failed write is tolerated so the policy's
+# "tell and escalate, do not retry" rule can still run after a payment outage.
 MAX_WRITES_PER_CASE = 2
 MAX_WRITES_PER_ACTION = 2
+MAX_FAILED_WRITES_PER_CASE = 1
 
 # Order IDs come from explicit order references or from a standalone number
 # validated against the verified customer's own orders. Plain dates, years,
@@ -94,7 +96,8 @@ class BudgetLedger:
     used: int = 0
     last_turn: int = 0
     exhausted: bool = False
-    writes: int = 0  # reserved for Stage 2 write accounting; Stage 1 keeps writes blocked
+    writes: int = 0  # successful writes only; a failed write changes no store state
+    failed_writes: int = 0
     write_log: list[dict[str, Any]] = field(default_factory=list)
 
     def record_call(self) -> None:
@@ -104,7 +107,10 @@ class BudgetLedger:
     def record_write(self, name: str, ok: bool) -> None:
         if not self.reliable:
             return
-        self.writes += 1
+        if ok:
+            self.writes += 1
+        else:
+            self.failed_writes += 1
         self.write_log.append({"tool": name, "ok": bool(ok), "turn": self.last_turn})
 
 
@@ -191,6 +197,7 @@ class CaseContext:
 
         self.write_action_active = False
         self.write_action_max = 0
+        self.write_action_start_writes = 0
         self.write_armed = False
 
     def _current_customer_text(self) -> str:
@@ -258,7 +265,9 @@ class CaseContext:
             self.ledger.exhausted = True
         return ToolOutcome(False, None, error)
 
-    def begin_write_action(self, max_writes: int = 1) -> None:
+    def begin_write_action(
+        self, max_writes: int = 1, *, allow_after_failure: bool = False
+    ) -> None:
         """Open the only gate through which a write tool may be called."""
 
         if not self.allow_writes:
@@ -269,8 +278,14 @@ class CaseContext:
             raise SecurityError("a write action is already active")
         if self.ledger.writes >= MAX_WRITES_PER_CASE:
             raise SecurityError("the per-case write limit has been reached")
+        if (
+            self.ledger.failed_writes >= MAX_FAILED_WRITES_PER_CASE
+            and not allow_after_failure
+        ):
+            raise SecurityError("a write already failed for this case; reply now")
 
         self.write_action_active = True
+        self.write_action_start_writes = self.ledger.writes
         self.write_action_max = min(
             max(1, int(max_writes)),
             MAX_WRITES_PER_ACTION,
@@ -280,6 +295,7 @@ class CaseContext:
     def end_write_action(self) -> None:
         self.write_action_active = False
         self.write_action_max = 0
+        self.write_action_start_writes = 0
         self.write_armed = False
 
     def call_write_tool(self, name: str, args: dict[str, Any] | None = None) -> ToolOutcome:
@@ -289,7 +305,7 @@ class CaseContext:
             return ToolOutcome(False, None, f"not a write tool: {name}")
         if not self.write_action_active:
             return ToolOutcome(False, None, "no authorized write action is active")
-        if self.ledger.writes >= self.write_action_max:
+        if self.ledger.writes - self.write_action_start_writes >= self.write_action_max:
             return ToolOutcome(False, None, "write action limit reached; reply now")
 
         self.write_armed = True

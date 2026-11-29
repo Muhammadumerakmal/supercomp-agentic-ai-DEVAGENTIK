@@ -607,7 +607,14 @@ def _wants_refund(value: str) -> bool | None:
 
 
 def _has_change_action(value: str, field_phrases: tuple[str, ...]) -> bool:
-    return _has_any(value, field_phrases) and _has_any(value, CHANGE_WORDS)
+    """Require a standalone identity field, so 'headphones' is not 'phone'."""
+
+    if not _has_any(value, CHANGE_WORDS):
+        return False
+    for phrase in field_phrases:
+        if re.search(rf"(?<![a-z]){re.escape(phrase)}(?![a-z])", value):
+            return True
+    return False
 
 
 def analyze(ctx: CaseContext) -> Intent:

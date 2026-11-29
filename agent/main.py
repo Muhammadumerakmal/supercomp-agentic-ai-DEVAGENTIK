@@ -215,7 +215,7 @@ def _handle_return_or_refund(ctx: CaseContext, intent: Intent) -> dict[str, Any]
     if not ctx.allow_writes:
         return reply_module.write_unavailable_reply(ctx.language)
 
-    return _execute_write_reply(ctx, decision, _return_reply)
+    return _execute_write_reply(ctx, decision, _return_reply, _return_failure_reply)
 
 
 def _return_reply(
@@ -715,17 +715,64 @@ def _execute_write_reply(
     ctx: CaseContext,
     decision: Decision,
     success_reply: Any,
+    failure_reply: Any | None = None,
 ) -> dict[str, Any]:
     result = actions.execute(ctx, decision)
     if result.ok:
         return success_reply(ctx, decision, result)
 
     error = str(result.error or "")
+    if failure_reply is not None:
+        alternate = failure_reply(ctx, decision, result)
+        if alternate is not None:
+            return alternate
     if TIME_LIMIT_ERROR in error or "exhausted" in error.lower():
         return reply_module.busy(ctx.language)
     if "already escalated" in error.lower():
         return reply_module.escalation_reply(ctx.language)
     return _safe_fallback(ctx.language)
+
+
+def _return_failure_reply(
+    ctx: CaseContext,
+    decision: Decision,
+    result: actions.ExecutionResult,
+) -> dict[str, Any] | None:
+    """Follow the live refund policy when a refund write fails mid-action.
+
+    The return may already be open, so the failure path must never claim a refund
+    happened. The refunds policy says a payment-system failure is escalated.
+    """
+
+    error = str(result.error or "")
+    if not actions.is_payment_outage(error):
+        return None
+    if not ctx.allow_writes or not ctx.ledger.reliable:
+        return reply_module.busy(ctx.language)
+    if not ctx.has_time_for_tool():
+        return reply_module.busy(ctx.language)
+
+    try:
+        load_policy(ctx, ("escalation",))
+    except PolicyError:
+        return _safe_fallback(ctx.language)
+
+    facts = dict(decision.facts)
+    order_id = str(facts.get("order_id", ""))
+    item_name = str(facts.get("item_name", "item"))
+    amount = facts.get("amount")
+    summary = (
+        f"Order {order_id}: a return was opened for {item_name}, but the payment "
+        f"system could not issue the refund"
+    )
+    summary += f" of {amount}." if amount is not None else "."
+
+    intent = Intent(language=ctx.language, current_text=ctx.current_text)
+    escalation = decisions.decide_escalation(intent, summary, None)
+    escalated = actions.execute(ctx, escalation)
+    if not escalated.ok:
+        return reply_module.busy(ctx.language)
+    return reply_module.refund_unavailable_reply(facts, ctx.language)
 
 
 def _policy_failure(ctx: CaseContext, exc: PolicyError) -> dict[str, Any]:

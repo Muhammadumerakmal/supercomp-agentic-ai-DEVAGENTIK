@@ -181,15 +181,21 @@ def execute(
             run_config=run_config,
         )
     except MaxTurnsExceeded:
-        # Reads are idempotent; deterministic fallback may complete safely if no
-        # mutating write succeeded. Never retry after a write.
-        if ctx.ledger.writes > 0:
+        # Reads are idempotent; the deterministic path may complete safely only
+        # if no write was attempted. Never repeat a possibly partial action.
+        if runtime.write_attempted or ctx.ledger.writes > 0:
             return reply_module.busy(ctx.language)
         return None
     except (ModelBehaviorError, AgentsException, Exception):
-        if ctx.ledger.writes > 0:
+        if runtime.write_attempted or ctx.ledger.writes > 0:
             return reply_module.busy(ctx.language)
         return None
+
+    # A payment outage is reported from verified Python facts, never from model
+    # wording: the model might otherwise claim the failed refund succeeded.
+    outage_facts = runtime.records.get("refund_unavailable")
+    if outage_facts:
+        return reply_module.refund_unavailable_reply(outage_facts, ctx.language)
 
     text = str(result.final_output or "").strip()
     if not text:
@@ -198,12 +204,13 @@ def execute(
         return reply_module.privacy_refusal(ctx.language)
     # A write-intent reply is trusted only when Python actually executed and
     # verified that write. Keyword checks cannot distinguish "was cancelled"
-    # from "cannot be cancelled", so unverified replies use the policy path.
+    # from "cannot be cancelled". If no write was attempted, the policy path can
+    # still answer; if one was attempted but not verified, never retry it.
     if (
         intent.primary_intent in {"cancel", "returns", "refund", "escalation"}
         and runtime.last_write is None
     ):
-        return None
+        return reply_module.busy(ctx.language) if runtime.write_attempted else None
 
     products: list[str] | None = None
     if intent.primary_intent == "product_advice":
