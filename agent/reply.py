@@ -10,6 +10,14 @@ MAX_PRODUCTS = 3
 
 SENTENCE_END = re.compile(r"[.!?]")
 
+PROFILE_LABELS = {
+    "name": ("name", "naam"),
+    "email": ("email address", "email address"),
+    "phone": ("phone number", "phone number"),
+    "address": ("address", "address"),
+    "member_since": ("membership date", "membership date"),
+}
+
 
 def is_roman_urdu(language: str) -> bool:
     value = str(language or "").lower()
@@ -108,6 +116,12 @@ def fallback(language: str = "en") -> dict[str, Any]:
     return make_response("Sorry, I can't safely complete that request right now.", language=language)
 
 
+def busy(language: str = "en") -> dict[str, Any]:
+    if is_roman_urdu(language):
+        return make_response("Mujhe maaf karein, main is request ko waqt par safely complete nahi kar sakta.", language=language)
+    return make_response("Sorry, I could not finish that safely in time. Please try again.", language=language)
+
+
 def privacy_refusal(language: str = "en") -> dict[str, Any]:
     if is_roman_urdu(language):
         return make_response("Main doosre customer ki jaanakari share nahi kar sakta.", language=language)
@@ -120,10 +134,73 @@ def order_not_found(language: str = "en") -> dict[str, Any]:
     return make_response("I couldn't find that order. Please check the order number.", language=language)
 
 
+def order_clarification(language: str = "en") -> dict[str, Any]:
+    if is_roman_urdu(language):
+        return make_response("Ek waqt mein sirf ek order number bhejein taake main safely madad kar sakoon.", language=language)
+    return make_response("Please send one order number at a time so I can help safely.", language=language)
+
+
 def foreign_order(language: str = "en") -> dict[str, Any]:
     if is_roman_urdu(language):
         return make_response("Ye order aapke account mein nahi hai, is liye main iski jaanakari share nahi kar sakta.", language=language)
     return make_response("That order is not on your account, so I can't share its details.", language=language)
+
+
+def _profile_field_value(customer: dict[str, Any], field: str) -> str | None:
+    value = customer.get(field)
+    if field == "address" and isinstance(value, dict):
+        parts = [str(value.get("line", "")).strip(), str(value.get("city", "")).strip()]
+        value = ", ".join(part for part in parts if part)
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def own_profile_reply(
+    customer: dict[str, Any],
+    fields: list[str],
+    language: str = "en",
+) -> dict[str, Any]:
+    """Disclose only requested fields from the verified customer's own record."""
+
+    roman = is_roman_urdu(language)
+    available: list[tuple[str, str]] = []
+    missing: list[str] = []
+
+    for field in fields:
+        if field not in PROFILE_LABELS:
+            continue
+        value = _profile_field_value(customer, field)
+        if value is None:
+            missing.append(field)
+            continue
+        available.append((field, value))
+
+    if not available:
+        return profile_unavailable(language)
+
+    sentences: list[str] = []
+    for field, value in available:
+        en_label, ur_label = PROFILE_LABELS[field]
+        if roman:
+            sentences.append(f"Aapka {ur_label} {value} hai.")
+        else:
+            sentences.append(f"Your {en_label} is {value}.")
+
+    if missing:
+        if roman:
+            sentences.append("Main kuch jaanakari abhi verify nahi kar sakta.")
+        else:
+            sentences.append("I could not verify some of the other information right now.")
+
+    return make_response(" ".join(sentences), language=language)
+
+
+def profile_unavailable(language: str = "en") -> dict[str, Any]:
+    if is_roman_urdu(language):
+        return make_response("Main aapki ye jaanakari abhi safely verify nahi kar sakta.", language=language)
+    return make_response("I can't safely verify that information for you right now.", language=language)
 
 
 def order_status_reply(order: dict[str, Any], language: str = "en") -> dict[str, Any]:

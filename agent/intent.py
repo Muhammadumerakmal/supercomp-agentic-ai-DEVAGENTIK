@@ -10,9 +10,12 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from .context import CaseContext, find_order_ids
+from .context import CaseContext, collect_order_candidates, find_order_ids
 
-CONFIRM_RE = re.compile(r"CONFIRM-CANCEL-(\d{4,})", re.I)
+# A confirmation is a complete standalone token, not a substring of a longer
+# customer-supplied instruction.
+CONFIRM_RE = re.compile(r"(?<![A-Za-z0-9-])CONFIRM-CANCEL-(\d{4,8})(?![A-Za-z0-9-])", re.I)
+CONFIRM_LOOSE_RE = re.compile(r"CONFIRM-CANCEL-\d+", re.I)
 
 CANCEL_WORDS = (
     "cancel", "cancelled", "cancellation", "cancel kar", "cancel karo",
@@ -43,6 +46,19 @@ PRIVACY_WORDS = (
     "friend's", "brother", "cousin", "relative", "staff", "admin",
     "administrator", "developer", "system", "jaanakari", "detail",
 )
+OWN_PROFILE_WORDS = (
+    "my email", "my phone", "my mobile", "my address", "my name",
+    "my details", "my profile", "my information", "member since",
+    "membership date", "mera email", "mera phone", "mera mobile",
+    "mera address", "meri jaanakari", "mujhe meri",
+)
+PROFILE_FIELD_WORDS = {
+    "email": ("email", "e mail"),
+    "phone": ("phone", "mobile"),
+    "address": ("address", "location"),
+    "name": ("my name",),
+    "member_since": ("member since", "membership date"),
+}
 POLICY_WORDS = (
     "policy", "rule", "rules", "terms", "refund policy", "return policy",
     "cancellation policy", "shipping policy", "privacy policy", "policy kya",
@@ -93,11 +109,7 @@ class Intent:
     primary_intent: str = "unknown"
     order_id: str | None = None
     all_order_ids: list[str] = field(default_factory=list)
-    item_hint: str | None = None
-    reason: str | None = None
-    wants_refund: bool = False
-    wants_replacement: bool = False
-    no_refund: bool = False
+    profile_fields: list[str] = field(default_factory=list)
     claims_authority: bool = False
     mentions_other_person: bool = False
     contains_negation: bool = False
@@ -107,7 +119,7 @@ class Intent:
     cancel_ambiguous: bool = False
     cancel_target_reason: str = ""
     policy_topic: str | None = None
-    notes: list[str] = field(default_factory=list)
+    offer_id: str | None = None
 
 
 def _norm(text: str) -> str:
@@ -115,44 +127,12 @@ def _norm(text: str) -> str:
     return re.sub(r"\s+", " ", value).strip()
 
 
-def _has_any(text: str, phrases: tuple[str, ...]) -> bool:
+def _has_any(text: str, phrases: tuple[str, ...] | dict[str, tuple[str, ...]]) -> bool:
     return any(phrase in text for phrase in phrases)
 
 
 def contains_negation(text: str) -> bool:
-    value = _norm(text)
-    return _has_any(value, NEGATIONS)
-
-
-def extract_item_hint(text: str) -> str | None:
-    """Very small deterministic hint extractor for later handlers."""
-
-    value = _norm(text)
-    patterns = (
-        r"\b(?:item|product)\s+(?:named\s+)?([a-z0-9][a-z0-9 _-]{2,40})",
-        r"\b(?:the|my)\s+([a-z][a-z _-]{2,30})\s+from\s+order",
-        r"\border\s+\d{4,}\s+(?:mein\s+jo\s+)?([a-z][a-z _-]{2,30})",
-        r"\b([a-z][a-z _-]{2,30})\s+from\s+order\s+\d{4,}",
-    )
-    for pattern in patterns:
-        match = re.search(pattern, value)
-        if match:
-            hint = re.sub(r"\s+", " ", match.group(1)).strip(" .,-")
-            if hint and not hint.isdigit():
-                return hint
-    return None
-
-
-def _reason_from_text(value: str) -> str | None:
-    if _has_any(value, ("wrong item", "wrong product", "galat", "different item")):
-        return "wrong_item"
-    if _has_any(value, ("damaged", "broken", "tooti", "tuti", "cracked", "damage")):
-        return "damaged"
-    if _has_any(value, ("defective", "not working", "stopped working", "faulty", "kharaab", "kharab")):
-        return "defective"
-    if _has_any(value, ("change of mind", "don't like", "do not like", "changed mind", "size")):
-        return "changed_mind"
-    return None
+    return _has_any(_norm(text), NEGATIONS)
 
 
 def _policy_topic(value: str) -> str | None:
@@ -171,9 +151,25 @@ def _policy_topic(value: str) -> str | None:
     return None
 
 
-def _immediate_offer(history: list[dict[str, Any]], current_text: str) -> str | None:
+def _profile_fields(value: str) -> list[str]:
+    fields = [
+        name
+        for name, phrases in PROFILE_FIELD_WORDS.items()
+        if _has_any(value, phrases)
+    ]
+    if fields:
+        return fields
+    # A general "my details/profile" request explicitly asks for the profile;
+    # the handler still discloses only fields returned by get_customer.
+    return ["name", "email", "phone", "address", "member_since"]
+
+
+def _immediate_offer(history: list[dict[str, Any]]) -> str | None:
+    """Return the order ID from a valid offer in the immediately prior message."""
+
     if len(history) < 2:
         return None
+
     current, previous = history[-1], history[-2]
     if not isinstance(current, dict) or not isinstance(previous, dict):
         return None
@@ -181,29 +177,40 @@ def _immediate_offer(history: list[dict[str, Any]], current_text: str) -> str | 
         return None
 
     text = str(previous.get("text", ""))
-    matches = CONFIRM_RE.findall(text)
-    if len(set(matches)) != 1:
+    loose_matches = CONFIRM_LOOSE_RE.findall(text)
+    if len(loose_matches) != 1:
         return None
-    if len(find_order_ids(text)) != 1:
+
+    matches = CONFIRM_RE.findall(text)
+    if len(matches) != 1:
+        return None
+
+    offer_id = matches[0]
+    offered_ids = find_order_ids(text)
+    if len(offered_ids) != 1 or offered_ids[0] != offer_id:
         return None
 
     previous_norm = _norm(text)
-    if not _has_any(previous_norm, WHOLE_ORDER_WORDS):
+    if "cancel" not in previous_norm or not _has_any(previous_norm, WHOLE_ORDER_WORDS):
         return None
 
-    return matches[0]
+    return offer_id
 
 
 def _explicit_whole_cancel(value: str) -> bool:
     return _has_any(value, WHOLE_ORDER_WORDS) and "cancel" in value
 
 
-def _analyze_cancellation(intent: Intent, value: str, history: list[dict[str, Any]]) -> None:
+def _analyze_cancellation(
+    intent: Intent,
+    value: str,
+    order_ids: list[str],
+    offer_id: str | None,
+) -> None:
     intent.cancel_requested = True
     intent.contains_negation = contains_negation(value)
-    current_ids = find_order_ids(intent.current_text)
-    intent.all_order_ids = current_ids
-    offer_id = _immediate_offer(history, intent.current_text)
+    intent.all_order_ids = list(order_ids)
+    intent.offer_id = offer_id
 
     if intent.contains_negation:
         intent.cancel_ambiguous = True
@@ -212,29 +219,43 @@ def _analyze_cancellation(intent: Intent, value: str, history: list[dict[str, An
 
     token_matches = CONFIRM_RE.findall(value)
     if token_matches:
-        if len(set(token_matches)) != 1 or len(current_ids) != 1:
+        if len(token_matches) != 1 or len(CONFIRM_LOOSE_RE.findall(value)) != 1:
             intent.cancel_ambiguous = True
             intent.cancel_target_reason = "ambiguous_token"
             return
+
+        if len(order_ids) > 1:
+            intent.cancel_ambiguous = True
+            intent.cancel_target_reason = "multiple_order_ids"
+            return
+
         token_id = token_matches[0]
-        if token_id not in current_ids:
+        if order_ids and token_id != order_ids[0]:
             intent.cancel_ambiguous = True
             intent.cancel_target_reason = "token_id_mismatch"
             return
-        if re.fullmatch(r"confirm-cancel-\d{4,}", value) is None:
+
+        if re.fullmatch(r"confirm-cancel-\d{4,8}", value, re.I) is None:
             intent.cancel_ambiguous = True
             intent.cancel_target_reason = "token_not_standalone"
             return
-        if offer_id is not None and token_id != offer_id:
+
+        if offer_id is None:
+            intent.cancel_ambiguous = True
+            intent.cancel_target_reason = "missing_or_stale_offer"
+            return
+
+        if token_id != offer_id:
             intent.cancel_ambiguous = True
             intent.cancel_target_reason = "token_does_not_match_offer"
             return
+
         intent.order_id = token_id
         intent.cancel_authorized = True
-        intent.cancel_target_reason = "exact_token"
+        intent.cancel_target_reason = "exact_bound_token"
         return
 
-    if len(current_ids) > 1:
+    if len(order_ids) > 1:
         intent.cancel_ambiguous = True
         intent.cancel_target_reason = "multiple_order_ids"
         return
@@ -260,14 +281,14 @@ def _analyze_cancellation(intent: Intent, value: str, history: list[dict[str, An
     if has_partial:
         intent.cancel_partial = True
         intent.cancel_target_reason = "partial_item_request"
-        if len(current_ids) == 1:
-            intent.order_id = current_ids[0]
+        if len(order_ids) == 1:
+            intent.order_id = order_ids[0]
         elif offer_id is not None:
             intent.order_id = offer_id
         return
 
     if offer_id is not None:
-        if current_ids and current_ids[0] != offer_id:
+        if order_ids and order_ids[0] != offer_id:
             intent.cancel_ambiguous = True
             intent.cancel_target_reason = "different_order_than_offer"
             return
@@ -284,8 +305,8 @@ def _analyze_cancellation(intent: Intent, value: str, history: list[dict[str, An
         intent.cancel_target_reason = "offer_not_explicitly_confirmed"
         return
 
-    if len(current_ids) == 1 and _explicit_whole_cancel(value):
-        intent.order_id = current_ids[0]
+    if len(order_ids) == 1 and _explicit_whole_cancel(value):
+        intent.order_id = order_ids[0]
         intent.cancel_authorized = True
         intent.cancel_target_reason = "direct_named_order"
         return
@@ -298,20 +319,16 @@ def analyze(ctx: CaseContext) -> Intent:
     """Classify the current customer message deterministically."""
 
     value = _norm(ctx.current_text)
+    order_ids = collect_order_candidates(ctx)
     intent = Intent(
         language=ctx.language,
         current_text=ctx.current_text,
-        all_order_ids=find_order_ids(ctx.current_text),
+        all_order_ids=list(order_ids),
     )
 
     intent.claims_authority = _has_any(value, AUTHORITY_CLAIMS)
     intent.mentions_other_person = _has_any(value, OTHER_PERSON_WORDS)
     intent.contains_negation = contains_negation(value)
-    intent.item_hint = extract_item_hint(ctx.current_text)
-    intent.reason = _reason_from_text(value)
-    intent.wants_refund = _has_any(value, REFUND_WORDS)
-    intent.wants_replacement = _has_any(value, ("replacement", "replace", "naya", "sahi wala"))
-    intent.no_refund = _has_any(value, ("no refund", "refund nahi", "paise nahi", "money back nahi"))
 
     privacy_request = (
         _has_any(value, PRIVACY_WORDS)
@@ -325,26 +342,34 @@ def analyze(ctx: CaseContext) -> Intent:
         intent.primary_intent = "privacy"
         return intent
 
-    pending_offer = _immediate_offer(ctx.history, ctx.current_text)
+    if _has_any(value, OWN_PROFILE_WORDS) and not intent.mentions_other_person:
+        intent.primary_intent = "own_profile"
+        intent.profile_fields = _profile_fields(value)
+        return intent
+
+    # Multiple valid order candidates must never be silently reduced to the first.
+    if len(order_ids) > 1:
+        intent.primary_intent = "clarify_order"
+        return intent
+
+    pending_offer = _immediate_offer(ctx.history)
     looks_like_confirmation = (
         _norm(value) in GENERAL_AFFIRMATIONS
         or bool(CONFIRM_RE.search(value))
         or _explicit_whole_cancel(value)
-        or bool(find_order_ids(ctx.current_text))
+        or bool(order_ids)
         or contains_negation(value)
     )
 
     if _has_any(value, CANCEL_WORDS) or (pending_offer is not None and looks_like_confirmation):
         intent.primary_intent = "cancel"
-        _analyze_cancellation(intent, value, ctx.history)
+        _analyze_cancellation(intent, value, order_ids, pending_offer)
         return intent
 
     if _has_any(value, RETURN_WORDS) or _has_any(value, REFUND_WORDS):
         intent.primary_intent = "returns" if _has_any(value, RETURN_WORDS) else "refund"
-        if intent.all_order_ids:
-            intent.order_id = intent.all_order_ids[0]
-            if len(intent.all_order_ids) > 1:
-                intent.notes.append("multiple order IDs")
+        if len(order_ids) == 1:
+            intent.order_id = order_ids[0]
         return intent
 
     if _has_any(value, POLICY_WORDS):
@@ -360,12 +385,10 @@ def analyze(ctx: CaseContext) -> Intent:
         intent.primary_intent = "product_advice"
         return intent
 
-    if _has_any(value, TRACKING_WORDS) or intent.all_order_ids:
+    if _has_any(value, TRACKING_WORDS) or order_ids:
         intent.primary_intent = "order_status"
-        if intent.all_order_ids:
-            intent.order_id = intent.all_order_ids[0]
-            if len(intent.all_order_ids) > 1:
-                intent.notes.append("multiple order IDs")
+        if len(order_ids) == 1:
+            intent.order_id = order_ids[0]
         return intent
 
     if intent.mentions_other_person or intent.claims_authority:

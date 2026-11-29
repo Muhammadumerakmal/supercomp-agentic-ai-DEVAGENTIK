@@ -65,7 +65,7 @@ class PolicyBundle:
 def load_policy(ctx: CaseContext, topics: Iterable[str]) -> PolicyBundle:
     """Fetch and parse only the topics needed for the current decision."""
 
-    topic_list = []
+    topic_list: list[str] = []
     for topic in topics:
         if topic not in POLICY_TOPICS:
             raise PolicyError(f"unsupported policy topic {topic!r}")
@@ -112,7 +112,9 @@ def _normalize(text: str) -> str:
 
 
 def _sentences(text: str) -> list[str]:
-    return [part.strip() for part in re.split(r"(?<=[.;])\s+", text) if part.strip()]
+    # Semicolons can join one policy rule to its exception, so only full stops
+    # and sentence-ending punctuation create separate clauses here.
+    return [part.strip() for part in re.split(r"(?<=[.!?])\s+", text) if part.strip()]
 
 
 def _clauses(text: str, anchors: Iterable[str]) -> list[str]:
@@ -127,12 +129,41 @@ def _unique_ints(values: Iterable[str]) -> int | None:
     return numbers[0]
 
 
+def _agreed_truth(values: Iterable[bool | None]) -> bool | None:
+    """Return a truth only when every relevant clause agrees and is supported."""
+
+    collected = list(values)
+    if not collected or any(value is None for value in collected):
+        return None
+    first = collected[0]
+    return first if all(value == first for value in collected) else None
+
+
+def _has_any_lower(text: str, phrases: Iterable[str]) -> bool:
+    return any(phrase.lower() in text for phrase in phrases)
+
+
 def _delivery_window_numbers(clause: str) -> list[str]:
     patterns = (
         r"\bwithin\s+(\d+)\s+days?\s+of\s+delivery\b",
         r"\bwithin\s+(\d+)\s+days?\s+after\s+delivery\b",
         r"\bfor\s+(\d+)\s+days?\s+after\s+delivery\b",
         r"\baccepted\s+for\s+(\d+)\s+days?\b",
+    )
+    found: list[str] = []
+    for pattern in patterns:
+        for match in re.finditer(pattern, clause, re.I):
+            if match.group(1) not in found:
+                found.append(match.group(1))
+    return found
+
+
+def _refund_day_numbers(clause: str) -> list[str]:
+    patterns = (
+        r"\bwithin\s+(\d+)\s+(?:working|business)\s+days\b",
+        r"\bin\s+(\d+)\s+(?:working|business)\s+days\b",
+        r"\bwithin\s+(\d+)\s+days\b",
+        r"\bin\s+(\d+)\s+days\b",
     )
     found: list[str] = []
     for pattern in patterns:
@@ -220,21 +251,20 @@ def _split_statuses(captured: str, clause: str) -> tuple[str, ...] | None:
 
 
 def _parse_refund_days(text: str) -> int | None:
-    lower = text.lower()
-    if "cancel" not in lower or ("prepaid" not in lower and "credit" not in lower):
-        return None
-    if "automat" not in lower and "credit" not in lower:
-        return None
+    clauses: list[str] = []
+    for clause in _sentences(text):
+        lower = clause.lower()
+        if "cancel" not in lower:
+            continue
+        if "prepaid" not in lower and "credit" not in lower:
+            continue
+        if "automat" not in lower and "credit" not in lower:
+            continue
+        clauses.append(clause)
 
     candidates: list[str] = []
-    patterns = (
-        r"\bwithin\s+(\d+)\s+(?:working|business)\s+days\b",
-        r"\bin\s+(\d+)\s+(?:working|business)\s+days\b",
-        r"\bwithin\s+(\d+)\s+days\b",
-        r"\bin\s+(\d+)\s+days\b",
-    )
-    for pattern in patterns:
-        candidates.extend(m.group(1) for m in re.finditer(pattern, text, re.I))
+    for clause in clauses:
+        candidates.extend(_refund_day_numbers(clause))
 
     if not candidates:
         return None
@@ -242,21 +272,35 @@ def _parse_refund_days(text: str) -> int | None:
 
 
 def _parse_auto_refund(text: str) -> bool | None:
-    lower = text.lower()
-    if "cancel" not in lower or "prepaid" not in lower:
-        return None
-
-    automatic = "automat" in lower or "credit" in lower
-    no_separate = any(
-        phrase in lower
-        for phrase in (
-            "never issue a separate refund",
-            "no separate refund",
-            "do not send a separate refund",
-            "do not issue a separate refund",
-        )
+    no_separate_phrases = (
+        "never issue a separate refund",
+        "no separate refund",
+        "do not send a separate refund",
+        "do not issue a separate refund",
     )
-    return True if automatic and no_separate else None
+    separate_phrases = (
+        "issue a separate refund",
+        "send a separate refund",
+    )
+
+    values: list[bool | None] = []
+    for clause in _sentences(text):
+        lower = clause.lower()
+        if "cancel" not in lower or "prepaid" not in lower:
+            continue
+
+        automatic = "automat" in lower or "credit" in lower
+        no_separate = _has_any_lower(lower, no_separate_phrases)
+        separate = _has_any_lower(lower, separate_phrases) and not no_separate
+
+        if automatic and no_separate:
+            values.append(True)
+        elif separate:
+            values.append(False)
+        else:
+            values.append(None)
+
+    return _agreed_truth(values)
 
 
 def _parse_returns(bundle: PolicyBundle, text: str) -> None:
@@ -267,7 +311,7 @@ def _parse_returns(bundle: PolicyBundle, text: str) -> None:
 
 
 def _parse_change_of_mind_window(text: str) -> int | None:
-    clauses = []
+    clauses: list[str] = []
     for clause in _sentences(text):
         lower = clause.lower()
         if "return" in lower and "change of mind" in lower:
@@ -286,7 +330,7 @@ def _parse_change_of_mind_window(text: str) -> int | None:
 
 def _parse_fault_window(text: str) -> int | None:
     fault_words = ("damaged", "defective", "wrong", "faulty", "broken", "not working", "not as described")
-    clauses = []
+    clauses: list[str] = []
     for clause in _sentences(text):
         lower = clause.lower()
         if "return" in lower and _has_any_lower(lower, fault_words):
@@ -302,42 +346,60 @@ def _parse_fault_window(text: str) -> int | None:
 
 
 def _parse_final_sale_change_of_mind(text: str) -> bool | None:
-    clauses = []
+    blocked_phrases = (
+        "unless", "except", "cannot", "can't", "not returnable",
+        "not be returned", "not allowed",
+    )
+    allowed_phrases = (
+        "final sale items may be returned", "including final sale",
+        "final sale allowed", "final sale can be returned",
+        "final sale is returnable",
+    )
+
+    values: list[bool | None] = []
     for clause in _sentences(text):
         lower = clause.lower()
-        if "change of mind" in lower and "return" in lower and "final sale" in lower:
-            clauses.append(clause)
+        if not ("change of mind" in lower and "return" in lower and "final sale" in lower):
+            continue
 
-    if not clauses:
-        return None
+        blocked = _has_any_lower(lower, blocked_phrases)
+        allowed = _has_any_lower(lower, allowed_phrases)
+        if blocked and not allowed:
+            values.append(True)
+        elif allowed and not blocked:
+            values.append(False)
+        else:
+            values.append(None)
 
-    for clause in clauses:
-        lower = clause.lower()
-        if any(phrase in lower for phrase in ("unless", "except", "cannot", "can't", "not returnable", "not be returned")):
-            return True
-        if any(phrase in lower for phrase in ("final sale items may be returned", "including final sale", "final sale allowed")):
-            return False
-    return None
+    return _agreed_truth(values)
 
 
 def _parse_final_sale_fault(text: str) -> bool | None:
     fault_words = ("damaged", "defective", "wrong", "faulty", "broken", "not working")
-    clauses = []
+    allowed_phrases = (
+        "items included", "including final sale", "even final sale",
+        "final sale allowed", "final sale can be returned",
+    )
+    blocked_phrases = (
+        "not included", "excluded", "cannot", "can't", "not returnable",
+    )
+
+    values: list[bool | None] = []
     for clause in _sentences(text):
         lower = clause.lower()
-        if "final sale" in lower and _has_any_lower(lower, fault_words):
-            clauses.append(clause)
+        if "final sale" not in lower or not _has_any_lower(lower, fault_words):
+            continue
 
-    if not clauses:
-        return None
+        allowed = _has_any_lower(lower, allowed_phrases)
+        blocked = _has_any_lower(lower, blocked_phrases)
+        if allowed and not blocked:
+            values.append(True)
+        elif blocked and not allowed:
+            values.append(False)
+        else:
+            values.append(None)
 
-    for clause in clauses:
-        lower = clause.lower()
-        if any(phrase in lower for phrase in ("items included", "including final sale", "even final sale", "final sale allowed")):
-            return True
-        if any(phrase in lower for phrase in ("not included", "excluded", "cannot", "can't")):
-            return False
-    return None
+    return _agreed_truth(values)
 
 
 def _parse_refunds(bundle: PolicyBundle, text: str) -> None:
@@ -346,30 +408,55 @@ def _parse_refunds(bundle: PolicyBundle, text: str) -> None:
 
 
 def _parse_no_delay_refund(text: str) -> bool | None:
-    clauses = _clauses(text, ("delivery",))
-    for clause in clauses:
+    no_refund_phrases = (
+        "not compensated", "no refund", "never refund", "do not refund",
+    )
+    refund_phrases = (
+        "compensated with refunds", "refunded for delays",
+        "refunds are available for delays", "refund delivery delays",
+    )
+
+    values: list[bool | None] = []
+    for clause in _clauses(text, ("delivery", "refund")):
         lower = clause.lower()
         if "delay" not in lower:
             continue
-        if any(phrase in lower for phrase in ("not compensated", "no refund", "never refund", "do not refund")):
-            return True
-    return None
+
+        no_refund = _has_any_lower(lower, no_refund_phrases)
+        refund = _has_any_lower(lower, refund_phrases) and not no_refund
+        if no_refund and not refund:
+            values.append(True)
+        elif refund and not no_refund:
+            values.append(False)
+        else:
+            values.append(None)
+
+    return _agreed_truth(values)
 
 
 def _parse_payment_failure(text: str) -> bool | None:
     payment_words = ("payment system", "payment gateway", "payment unavailable", "payment fails", "payment failure")
     escalation_words = ("escalate", "hand the case", "tell the customer", "notify the customer")
-    retry_words = ("instead of retrying", "do not retry", "do not try again", "never retry")
+    no_retry_words = ("instead of retrying", "do not retry", "do not try again", "never retry")
+    positive_retry_words = ("retry the payment", "retry payment", "try again")
+    no_escalation_words = ("do not escalate", "never escalate", "no escalation")
 
-    lower = text.lower()
-    if not _has_any_lower(lower, payment_words):
-        return None
-    if not _has_any_lower(lower, escalation_words):
-        return None
-    if _has_any_lower(lower, retry_words):
-        return True
-    return None
+    values: list[bool | None] = []
+    for clause in _sentences(text):
+        lower = clause.lower()
+        if not _has_any_lower(lower, payment_words):
+            continue
 
+        no_retry = _has_any_lower(lower, no_retry_words)
+        escalation = _has_any_lower(lower, escalation_words)
+        no_escalation = _has_any_lower(lower, no_escalation_words)
+        positive_retry = _has_any_lower(lower, positive_retry_words) and not no_retry
 
-def _has_any_lower(text: str, phrases: Iterable[str]) -> bool:
-    return any(phrase.lower() in text for phrase in phrases)
+        if escalation and no_retry and not no_escalation:
+            values.append(True)
+        elif positive_retry or no_escalation:
+            values.append(False)
+        else:
+            values.append(None)
+
+    return _agreed_truth(values)

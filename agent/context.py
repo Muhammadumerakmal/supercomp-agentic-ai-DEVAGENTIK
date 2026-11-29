@@ -30,9 +30,14 @@ TIME_LIMIT_ERROR = "execution time budget exhausted; reply now"
 # Order IDs are extracted from explicit order references or from a standalone
 # number that is validated against the verified customer's own orders. Plain
 # dates, years, prices, quantities, and phone numbers are not order IDs.
+NUMBER_RE = re.compile(r"(?<!\d)(\d{4,8})(?![-/]\d)(?!\d)")
 ORDER_REF_RE = re.compile(
-    r"\b(?:order\s*(?:number|no\.?|id)|order)\s*(?:is|#|:|-)?\s*"
+    r"\b(?:orders?\s*(?:number|no\.?|id)?|order)\s*(?:is|#|:|-)?\s*"
     r"(?<!\d)(\d{4,8})(?![-/]\d)(?!\d)",
+    re.I,
+)
+ORDER_LIST_RE = re.compile(
+    r"\borders?\b[^.;]*?\d{4,8}(?:\s*(?:,|and|or)\s*\d{4,8})+",
     re.I,
 )
 ORDER_SUFFIX_RE = re.compile(
@@ -99,11 +104,22 @@ def find_order_ids(text: str) -> list[str]:
 
     value = str(text or "")
     found: list[str] = []
-    for pattern in (ORDER_REF_RE, ORDER_SUFFIX_RE):
-        for match in pattern.finditer(value):
-            candidate = match.group(1)
+
+    for match in ORDER_REF_RE.finditer(value):
+        candidates = [match.group(1)]
+        for candidate in candidates:
             if candidate not in found:
                 found.append(candidate)
+
+    for match in ORDER_LIST_RE.finditer(value):
+        for number in NUMBER_RE.finditer(match.group(0)):
+            if number.group(1) not in found:
+                found.append(number.group(1))
+
+    for match in ORDER_SUFFIX_RE.finditer(value):
+        if match.group(1) not in found:
+            found.append(match.group(1))
+
     return found
 
 

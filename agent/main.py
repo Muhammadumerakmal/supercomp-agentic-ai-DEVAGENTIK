@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import Any
 
 from . import reply as reply_module
-from .context import CaseContext
+from .context import TIME_LIMIT_ERROR, CaseContext
 from .intent import Intent, analyze
 from .policy import PolicyError, load_policy
 
@@ -33,6 +33,12 @@ def _dispatch(ctx: CaseContext, intent: Intent) -> dict[str, Any]:
 
     if intent.primary_intent == "privacy":
         return reply_module.privacy_refusal(ctx.language)
+
+    if intent.primary_intent == "clarify_order":
+        return reply_module.order_clarification(ctx.language)
+
+    if intent.primary_intent == "own_profile":
+        return _handle_own_profile(ctx, intent)
 
     if intent.primary_intent == "cancel":
         return _handle_cancel(ctx, intent)
@@ -59,17 +65,20 @@ def _dispatch(ctx: CaseContext, intent: Intent) -> dict[str, Any]:
 
 
 def _handle_cancel(ctx: CaseContext, intent: Intent) -> dict[str, Any]:
-    # A clear direct request for the entire named order is explicit authorization,
-    # but Stage 1 still performs no write. Ambiguous and partial cases ask for a
-    # bound confirmation marker.
+    # A clear direct request for the entire named order is explicit authorization
+    # intent, but Stage 1 still performs no write. Ambiguous and partial cases ask
+    # for a bound confirmation marker.
     if not intent.cancel_authorized:
-        return reply_module.cancellation_clarification(intent.order_id, ctx.language)
+        target = intent.order_id or intent.offer_id
+        return reply_module.cancellation_clarification(target, ctx.language)
 
     order_id = intent.order_id
     if not order_id:
         return reply_module.cancellation_clarification(None, ctx.language)
 
     order, status = ctx.get_owned_order(order_id)
+    if status == "timeout":
+        return reply_module.busy(ctx.language)
     if status == "foreign":
         return reply_module.foreign_order(ctx.language)
     if status != "owned" or order is None:
@@ -78,7 +87,9 @@ def _handle_cancel(ctx: CaseContext, intent: Intent) -> dict[str, Any]:
     try:
         policy = load_policy(ctx, ("cancellation",))
         policy.require_cancellation()
-    except PolicyError:
+    except PolicyError as exc:
+        if TIME_LIMIT_ERROR in str(exc):
+            return reply_module.busy(ctx.language)
         return _safe_fallback(ctx.language)
 
     current_status = str(order.get("status", ""))
@@ -100,6 +111,8 @@ def _handle_order_status(ctx: CaseContext, intent: Intent) -> dict[str, Any]:
     order_id = intent.order_id
     if not order_id:
         orders, status = ctx.list_owned_orders()
+        if status == "timeout":
+            return reply_module.busy(ctx.language)
         if status == "ok" and len(orders) == 1:
             order_id = str(orders[0].get("order_id", ""))
         else:
@@ -109,6 +122,8 @@ def _handle_order_status(ctx: CaseContext, intent: Intent) -> dict[str, Any]:
             )
 
     order, ownership = ctx.get_owned_order(order_id)
+    if ownership == "timeout":
+        return reply_module.busy(ctx.language)
     if ownership == "foreign":
         return reply_module.foreign_order(ctx.language)
     if ownership != "owned" or order is None:
@@ -123,9 +138,11 @@ def _handle_return_or_refund_question(ctx: CaseContext, intent: Intent) -> dict[
 
     if intent.order_id:
         _, ownership = ctx.get_owned_order(intent.order_id)
+        if ownership == "timeout":
+            return reply_module.busy(ctx.language)
         if ownership == "foreign":
             return reply_module.foreign_order(ctx.language)
-        if ownership not in {"owned"}:
+        if ownership != "owned":
             return reply_module.order_not_found(ctx.language)
 
     try:
@@ -134,10 +151,24 @@ def _handle_return_or_refund_question(ctx: CaseContext, intent: Intent) -> dict[
             policy.require_returns()
         else:
             policy.require_refunds()
-    except PolicyError:
+    except PolicyError as exc:
+        if TIME_LIMIT_ERROR in str(exc):
+            return reply_module.busy(ctx.language)
         return _safe_fallback(ctx.language)
 
     return reply_module.policy_reply(topic, policy.raw[topic], ctx.language)
+
+
+def _handle_own_profile(ctx: CaseContext, intent: Intent) -> dict[str, Any]:
+    customer, status = ctx.get_owned_customer()
+    if status == "timeout":
+        return reply_module.busy(ctx.language)
+    if status == "foreign":
+        return reply_module.privacy_refusal(ctx.language)
+    if status != "owned" or customer is None:
+        return reply_module.profile_unavailable(ctx.language)
+
+    return reply_module.own_profile_reply(customer, intent.profile_fields, ctx.language)
 
 
 def _handle_policy_question(ctx: CaseContext, intent: Intent) -> dict[str, Any]:
@@ -158,10 +189,14 @@ def _handle_policy_question(ctx: CaseContext, intent: Intent) -> dict[str, Any]:
             else:
                 policy.require_refunds()
             text = policy.raw[topic]
-        except PolicyError:
+        except PolicyError as exc:
+            if TIME_LIMIT_ERROR in str(exc):
+                return reply_module.busy(ctx.language)
             return _safe_fallback(ctx.language)
     else:
         text, error = ctx.get_policy_text(topic)
+        if error == TIME_LIMIT_ERROR:
+            return reply_module.busy(ctx.language)
         if error or not text:
             return _safe_fallback(ctx.language)
 
@@ -170,7 +205,11 @@ def _handle_policy_question(ctx: CaseContext, intent: Intent) -> dict[str, Any]:
 
 def _handle_faq(ctx: CaseContext, intent: Intent) -> dict[str, Any]:
     outcome = ctx.call_tool("search_faq", {"query": ctx.current_text})
-    if not outcome.ok or not isinstance(outcome.result, dict):
+    if not outcome.ok:
+        if outcome.error == TIME_LIMIT_ERROR:
+            return reply_module.busy(ctx.language)
+        return _safe_fallback(ctx.language)
+    if not isinstance(outcome.result, dict):
         return _safe_fallback(ctx.language)
 
     results = outcome.result.get("results") or []
