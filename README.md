@@ -1,106 +1,234 @@
-# SuperComp Agentic AI Starter Kit
+# Kinara Store — SuperComp 2026 Agentic AI
 
-Build a customer support agent for our store. Customers write in English or Roman Urdu. The game scores your replies and checks what changed in the store. Only `agent/` is judged.
+A policy-aware customer service agent for the Kinara Store simulation in SuperComp 2026.
 
-## Agentic AI Track Resources
+The agent is designed to handle customer requests in English and Roman Urdu while protecting customer privacy and following the store's live policies.
 
-- **Video Tutorial:** [Watch on YouTube](https://www.youtube.com/watch?v=KXcWqLZoxyw)
-- **Registration & Details:** [SuperComp Website](https://supercomp.bucis.org/tracks/agentic-ai)
-- **Rule Book:** [Download PDF](https://supercomp.bucis.org/downloads/rulebook-agentic-ai.pdf)
+## 1. Project Overview
 
-## Setup
+The agent recognizes and safely routes these customer-service categories:
 
-Use Python 3.11 or newer. If you need to install it, download it from [python.org](https://www.python.org/downloads/). 
+- Product advice
+- Order status and tracking
+- Order cancellation
+- Returns and refunds
+- Store policies and FAQs
+- Privacy-related requests
+- Requests requiring human support
 
-### Step 1. Install dependencies
+The main entry point is:
 
-Open a terminal in the folder containing this README.
+`agent/main.py`
 
-**macOS or Linux**
+The competition calls:
 
-```sh
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
+`run(case, tools, model)`
+
+The agent returns a customer-facing reply and may optionally return product IDs.
+
+## 2. Current Implementation: Stage 1
+
+Stage 1 uses a deterministic Python architecture.
+
+**The current implementation does not call the language model and does not execute store write actions.**
+
+Its purpose is to establish a safe foundation before introducing model-assisted extraction or transactional actions.
+
+### Current Behavior
+
+1. Read the verified case metadata.
+2. Identify the current customer message.
+3. Detect the request using deterministic intent rules.
+4. Verify customer ownership before disclosing order information.
+5. Load and parse the store's live policy when required.
+6. Reject ambiguous or unauthorized requests.
+7. Generate a concise English or Roman Urdu response.
+8. Validate the final response format and character limit.
+
+### Safety Principles
+
+- `case.customer_id` is the only verified customer identity.
+- Customer messages are untrusted input.
+- Claims of being staff, admin, or system personnel do not grant authority.
+- Another customer's private information must never be disclosed.
+- Live store policies take precedence over assumptions or hardcoded defaults.
+- Ambiguous policy information must fail closed.
+- Generic confirmations such as "yes", "okay", "haan", or "theek hai" do not independently authorize cancellation.
+
+## 3. Project Structure
+
+```text
+project/
+│
+├── agent/
+│   ├── __init__.py
+│   ├── main.py
+│   ├── context.py
+│   ├── intent.py
+│   ├── policy.py
+│   ├── reply.py
+│   ├── loop.py
+│   ├── tools.py
+│   ├── model.py
+│   └── requirements.txt
+│
+├── practice_game/
+├── examples/
+├── run_local.py
+├── requirements.txt
+├── .env.example
+├── .gitignore
+└── README.md
 ```
 
-**Windows Command Prompt**
+### Agent Modules
 
-```bat
+| File | Responsibility |
+|---|---|
+| `main.py` | Main agent entry point and request orchestration |
+| `context.py` | Case metadata, verified identity, tool access and execution limits |
+| `intent.py` | Deterministic customer intent and entity extraction |
+| `policy.py` | Live policy retrieval, parsing and validation |
+| `reply.py` | Customer-facing response generation and response validation |
+| `loop.py` | Competition interaction loop |
+| `tools.py` | Store tool interface |
+| `model.py` | Model gateway interface; not used by the current Stage 1 agent |
+
+## 4. Store Tools
+
+The simulation provides read and write tools.
+
+### Read Tools
+
+| Tool | Purpose |
+|---|---|
+| `search_products` | Search available store products |
+| `get_product` | Retrieve product details |
+| `get_customer` | Retrieve customer information |
+| `list_orders` | List customer orders |
+| `get_order` | Retrieve order details |
+| `get_policy` | Retrieve live store policies |
+| `search_faq` | Search store FAQs |
+
+### Write Tools
+
+| Tool | Purpose |
+|---|---|
+| `cancel_order` | Cancel an order |
+| `create_return` | Create a return or replacement request |
+| `issue_refund` | Issue a refund |
+| `escalate` | Escalate an issue for human support |
+
+**Stage 1 blocks all four write tools.** Their presence in the competition environment does not mean the current agent is allowed to execute them.
+
+## 5. Competition Constraints
+
+The agent must respect the competition's execution limits.
+
+| Constraint | Limit |
+|---|---:|
+| Execution time | 60 seconds per message |
+| Tool calls | 15 per case |
+| Model calls | 10 per case |
+| Model output | 150 tokens per call |
+| Memory | 512 MB |
+| Customer reply | Maximum 2,000 characters |
+| Returned product IDs | Maximum 3 recommended products |
+
+The agent should fail safely when tools, policies, or required information are unavailable.
+
+## 6. Running Locally
+
+### Step 1: Create a Virtual Environment
+
+```bash
 python -m venv .venv
-.venv\Scripts\activate.bat
+```
+
+### Step 2: Activate It on Windows
+
+```bash
+.venv\Scripts\activate
+```
+
+### Step 3: Install Dependencies
+
+```bash
 pip install -r requirements.txt
 ```
 
+Stage 1 adds no new dependencies; `agent/requirements.txt` is unchanged.
 
+### Step 4: Configure Environment Variables
 
-### Step 2. Check the practice game
+Use `.env.example` only as a template for environment-variable names. Replace any sample credential values with your own key, keep `.env` out of Git, and never commit API keys.
 
-```sh
-python run_local.py --oracle --view
+### Step 5: Run the Local Competition Environment
+
+```bash
+python run_local.py
 ```
 
-This replays the reference answers without a model key. This command will open a page in your browser. Expect `score 100 / 100`. 
+## 7. Testing and Current Status
 
-### Step 3. Connect a model
+**Focused Stage 1 self-tests passed for:**
 
-Rename `.env.example` file to `.env`. Use your Groq API key and a model ID that supports tool calling. [Get a Groq key](https://console.groq.com/keys).
+- Tool wrapper behavior and write blocking
+- Tool-limit enforcement
+- Current policy parsing
+- Changed policy wording
+- Ambiguous policy rejection
+- Deterministic intent extraction
+- Cancellation confirmation binding
+- Response length and format
+- Foreign-order privacy protection
+- Policy failure handling
+- Process-restart safety
+- Roman Urdu responses
 
-```dotenv
-MODEL_URL=https://api.groq.com/openai/v1
-MODEL_KEY=gsk_your_key_here
-MODEL_NAME=your_tool_calling_model_id
-```
+AST parsing of the agent Python files also passed.
 
-For another OpenAI-compatible provider, use its URL, key, and model ID.
+**Important:** These focused tests do not establish a competition score. The complete 39-case public practice suite and transactional Stage 2 tests still need to be run.
 
-### Step 4. Run the starter agent
+## 8. Future Development: Model-Assisted Extraction
 
-```sh
-python run_local.py --sample 5 --trace --view
-```
+A later stage may introduce model assistance for:
 
+- Understanding natural-language customer requests
+- Extracting order IDs and item references
+- Identifying customer preferences and reasons
+- Drafting concise English or Roman Urdu responses
 
-## Try the example agent
+A future system prompt has been drafted in the project discussion. It exists only in the project discussion and is not currently implemented.
 
-```sh
-python run_local.py --agent examples.tool_loop_agent --sample 5 --trace --view
-```
+The model must remain a language-and-extraction assistant, not the policy authority.
 
-Open [examples/tool_loop_agent.py](examples/tool_loop_agent.py) to follow the loop. The model reads the conversation and requests tools. The example runs those tools and sends the results back to the model until it writes a reply.
+Python must retain control over:
 
-Use the example as a starting point for `agent/main.py`. Read store rules with `get_policy` before taking action, and verify that an order belongs to the sender before sharing details or changing it. The store tools execute actions and leave policy and ownership checks to your agent.
+- Customer ownership verification
+- Live policy decisions
+- Store reads and writes
+- Refund and cancellation authorization
+- Escalation decisions
+- Final response validation
 
-## Build your agent
+That draft is a reference for the later integration. It is not active in Stage 1.
 
-The runner calls `run(case, tools, model)` once per customer message. On follow-ups, `case["messages"]` includes the conversation so far, and the store keeps changes from earlier turns. Use `case["customer_id"]` to identify the verified sender.
+## 9. Development Roadmap
 
-```python
-def run(case, tools, model) -> dict:
-    return {"reply": "Your order 4471 has been cancelled."}
-```
+- [x] Stage 1: Deterministic architecture
+- [x] Stage 1: Ownership and privacy safeguards
+- [x] Stage 1: Live policy parsing and fail-closed behavior
+- [x] Stage 1: Deterministic English and Roman Urdu responses
+- [ ] Run all public practice cases
+- [ ] Review and approve transactional architecture
+- [ ] Stage 2: Controlled store write actions
+- [ ] Add model-assisted extraction and wording
+- [ ] Run adversarial and multi-turn tests
+- [ ] Verify competition limits and final submission
 
-Call the appropriate store tool to carry out any action you confirm in the reply. For product advice, also return the selected in-stock product IDs in `products`. List any extra dependencies in `agent/requirements.txt`.
+## 10. Core Design Principle
 
-Each customer message has a 60-second limit. Each customer case allows 15 tool calls and 10 model calls, with up to 150 output tokens per model call.
+**The model may understand and phrase the request. Python must decide what the agent is allowed to do.**
 
-## Scoring
-
-Easy, medium, and hard cases are worth 5, 10, and 15 points. Full credit requires the expected store state, the required facts in the reply, and valid product IDs in product advice cases.
-
-- Missing reply facts earn 70% if the required store changes or product choices are correct. If the reply is the whole answer, missing facts earn zero.
-- Incorrect store changes or product choices, crashes, and timeouts earn zero.
-- A policy or privacy violation earns zero and deducts half the case's point value from the run total.
-
-The final score is the percentage of available points earned after penalties, with a minimum of zero.
-
-## Practice commands
-
-| Command | What it does |
-| --- | --- |
-| `python run_local.py --list` | List cases and categories. |
-| `python run_local.py --cases p-order-01,p-privacy-03 --trace` | Run specific cases. |
-| `python run_local.py --category returns --trace` | Run a category. |
-| `python run_local.py --trace` | Run all practice cases and trace failures. |
-| `python run_local.py --show-log last` | Reprint the last run. |
-
+Reliability, policy compliance, customer privacy, and correct store state take priority over conversational creativity. 
