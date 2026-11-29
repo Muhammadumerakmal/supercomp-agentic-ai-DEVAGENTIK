@@ -1,24 +1,29 @@
-"""Stage 1 policy-first agent foundation.
+"""Stage 2 policy-first agent.
 
-Stage 1 is intentionally read-only. It never calls cancel_order, create_return,
-issue_refund, or escalate. Deterministic intent extraction and live policy
-parsing are in place; write handlers will be added only after Stage 1 review.
+The public entry point remains run(case, tools, model). The model is accepted
+for interface compatibility but is never called. Python verifies identity,
+ownership, policy, intent, writes, escalation, and the final reply. Only
+agent.actions executes mutating tools, and only after a pure decision has been
+approved by live policy.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
+from . import actions
+from . import decisions
 from . import reply as reply_module
 from .context import TIME_LIMIT_ERROR, CaseContext
+from .decisions import Decision
 from .intent import Intent, analyze
 from .policy import PolicyError, load_policy
 
 
 def run(case: dict[str, Any], tools: Any, model: Any) -> dict[str, Any]:
-    """Called once for every customer turn. Stage 1 performs no writes."""
+    """Called once for every customer turn. The model is never consulted."""
 
-    ctx = CaseContext(case, tools, model, allow_writes=False)
+    ctx = CaseContext(case, tools, model, allow_writes=True)
 
     try:
         intent = analyze(ctx)
@@ -31,8 +36,8 @@ def _dispatch(ctx: CaseContext, intent: Intent) -> dict[str, Any]:
     if intent.claims_authority:
         return reply_module.privacy_refusal(ctx.language)
 
-    if intent.primary_intent == "privacy":
-        return reply_module.privacy_refusal(ctx.language)
+    if intent.primary_intent in {"privacy", "privacy_with_own_order"}:
+        return _handle_privacy(ctx, intent)
 
     if intent.primary_intent == "clarify_order":
         return reply_module.order_clarification(ctx.language)
@@ -40,11 +45,14 @@ def _dispatch(ctx: CaseContext, intent: Intent) -> dict[str, Any]:
     if intent.primary_intent == "own_profile":
         return _handle_own_profile(ctx, intent)
 
+    if intent.primary_intent == "escalation":
+        return _handle_escalation(ctx, intent)
+
     if intent.primary_intent == "cancel":
         return _handle_cancel(ctx, intent)
 
     if intent.primary_intent in {"returns", "refund"}:
-        return _handle_return_or_refund_question(ctx, intent)
+        return _handle_return_or_refund(ctx, intent)
 
     if intent.primary_intent == "order_status":
         return _handle_order_status(ctx, intent)
@@ -56,107 +64,204 @@ def _dispatch(ctx: CaseContext, intent: Intent) -> dict[str, Any]:
         return _handle_faq(ctx, intent)
 
     if intent.primary_intent == "product_advice":
-        return reply_module.make_response(
-            "Please tell me the product type, budget, and any must-have features.",
-            language=ctx.language,
-        )
+        return _handle_product_advice(ctx, intent)
 
     return _safe_fallback(ctx.language)
 
 
+# --- Cancellation ------------------------------------------------------------
+
 def _handle_cancel(ctx: CaseContext, intent: Intent) -> dict[str, Any]:
-    # A clear direct request for the entire named order is explicit authorization
-    # intent, but Stage 1 still performs no write. Ambiguous and partial cases ask
-    # for a bound confirmation marker.
     if not intent.cancel_authorized:
         target = intent.order_id or intent.offer_id
         return reply_module.cancellation_clarification(target, ctx.language)
 
-    order_id = intent.order_id
-    if not order_id:
-        return reply_module.cancellation_clarification(None, ctx.language)
-
-    order, status = ctx.get_owned_order(order_id)
-    if status == "timeout":
-        return reply_module.busy(ctx.language)
-    if status == "foreign":
-        return reply_module.foreign_order(ctx.language)
-    if status != "owned" or order is None:
-        return reply_module.order_not_found(ctx.language)
-
-    try:
-        policy = load_policy(ctx, ("cancellation",))
-        policy.require_cancellation()
-    except PolicyError as exc:
-        if TIME_LIMIT_ERROR in str(exc):
-            return reply_module.busy(ctx.language)
-        return _safe_fallback(ctx.language)
-
-    current_status = str(order.get("status", ""))
-    eligible = current_status in policy.cancellable_statuses
-    payment = order.get("payment") if isinstance(order.get("payment"), dict) else {}
-    cod = str(payment.get("method", "")).lower() in {"cod", "cash", "cash_on_delivery"}
-
-    return reply_module.cancellation_read_only_reply(
-        order_id=order_id,
-        status=current_status,
-        eligible=eligible,
-        refund_days=policy.refund_days,
-        cod=cod,
-        language=ctx.language,
-    )
-
-
-def _handle_order_status(ctx: CaseContext, intent: Intent) -> dict[str, Any]:
-    order_id = intent.order_id
-    if not order_id:
-        orders, status = ctx.list_owned_orders()
-        if status == "timeout":
-            return reply_module.busy(ctx.language)
-        if status == "ok" and len(orders) == 1:
-            order_id = str(orders[0].get("order_id", ""))
-        else:
-            return reply_module.make_response(
-                "Please send the order number so I can check its status.",
-                language=ctx.language,
-            )
-
-    order, ownership = ctx.get_owned_order(order_id)
+    order, ownership = _resolve_owned_order(ctx, intent)
     if ownership == "timeout":
         return reply_module.busy(ctx.language)
+    if ownership == "clarify":
+        return reply_module.order_clarification(ctx.language)
     if ownership == "foreign":
         return reply_module.foreign_order(ctx.language)
     if ownership != "owned" or order is None:
         return reply_module.order_not_found(ctx.language)
 
+    try:
+        policy = load_policy(ctx, ("cancellation", "returns"))
+    except PolicyError as exc:
+        return _policy_failure(ctx, exc)
+
+    decision = decisions.decide_cancellation(intent, order, policy, policy)
+    if decision.kind == "deny":
+        return reply_module.cancellation_denied_reply(decision.facts, ctx.language)
+
+    return _execute_write_reply(ctx, decision, _cancellation_reply)
+
+
+def _cancellation_reply(
+    ctx: CaseContext,
+    decision: Decision,
+    result: actions.ExecutionResult,
+) -> dict[str, Any]:
+    return reply_module.cancellation_success_reply(decision.facts, ctx.language)
+
+
+# --- Returns and refunds -----------------------------------------------------
+
+def _handle_return_or_refund(ctx: CaseContext, intent: Intent) -> dict[str, Any]:
+    try:
+        policy = load_policy(ctx, ("returns", "refunds"))
+    except PolicyError as exc:
+        return _policy_failure(ctx, exc)
+
+    if intent.delivery_delay and intent.wants_refund is True:
+        return reply_module.refund_policy_denied_reply(policy.raw["refunds"], ctx.language)
+
+    if intent.payment_failure and policy.payment_failure_escalate is True:
+        summary = f"Customer reports a payment failure while requesting a refund."
+        decision = decisions.decide_escalation(intent, summary, policy)
+        try:
+            load_policy(ctx, ("escalation",))
+        except PolicyError as exc:
+            return _policy_failure(ctx, exc)
+        return _execute_write_reply(
+            ctx, decision, lambda c, d, r: reply_module.escalation_reply(c.language)
+        )
+
+    order, ownership = _resolve_owned_order(ctx, intent)
+    if ownership == "timeout":
+        return reply_module.busy(ctx.language)
+    if ownership == "clarify":
+        return reply_module.order_clarification(ctx.language)
+    if ownership == "foreign":
+        return reply_module.foreign_order(ctx.language)
+    if ownership != "owned" or order is None:
+        return reply_module.order_not_found(ctx.language)
+
+    products_by_id = _load_order_products(ctx, order)
+    item = decisions.choose_item(order, intent, products_by_id)
+    product = products_by_id.get(str((item or {}).get("product_id", "")))
+
+    decision = decisions.decide_return(
+        intent,
+        order,
+        item,
+        product,
+        policy,
+        policy,
+        ctx.today,
+    )
+
+    if decision.kind == "need_item":
+        if is_roman(ctx.language):
+            text = "Kya aap bata sakte hain ke aap ko kis item ka return chahiye?"
+        else:
+            text = "Which item from that order would you like to return?"
+        return reply_module.make_response(text, language=ctx.language)
+
+    if decision.kind == "deny":
+        return reply_module.return_denied_reply(decision.facts, ctx.language)
+
+    return _execute_write_reply(ctx, decision, _return_reply)
+
+
+def _return_reply(
+    ctx: CaseContext,
+    decision: Decision,
+    result: actions.ExecutionResult,
+) -> dict[str, Any]:
+    return reply_module.return_success_reply(decision.facts, ctx.language)
+
+
+# --- Order tracking ----------------------------------------------------------
+
+def _handle_order_status(ctx: CaseContext, intent: Intent) -> dict[str, Any]:
+    order, ownership = _resolve_owned_order(ctx, intent)
+    if ownership == "timeout":
+        return reply_module.busy(ctx.language)
+    if ownership == "clarify":
+        return reply_module.order_clarification(ctx.language)
+    if ownership == "foreign":
+        return reply_module.foreign_order(ctx.language)
+    if ownership != "owned" or order is None:
+        return reply_module.order_not_found(ctx.language)
+
+    if _marked_delivered_not_received(order, ctx.current_text):
+        return _handle_delivered_not_received(ctx, order)
+
     return reply_module.order_status_reply(order, ctx.language)
 
 
-def _handle_return_or_refund_question(ctx: CaseContext, intent: Intent) -> dict[str, Any]:
-    # Read-only Stage 1: explain live policy, but do not open returns or refunds.
-    topic = "returns" if intent.primary_intent == "returns" else "refunds"
+def _marked_delivered_not_received(order: dict[str, Any], text: str) -> bool:
+    if str(order.get("status", "")).strip() != "delivered":
+        return False
+    value = str(text or "").lower()
+    return any(
+        phrase in value
+        for phrase in (
+            "never got", "not received", "haven't received", "have not received",
+            "where is my parcel", "missing", "no parcel", "parcel nahi mila",
+        )
+    )
 
-    if intent.order_id:
-        _, ownership = ctx.get_owned_order(intent.order_id)
-        if ownership == "timeout":
-            return reply_module.busy(ctx.language)
-        if ownership == "foreign":
-            return reply_module.foreign_order(ctx.language)
-        if ownership != "owned":
-            return reply_module.order_not_found(ctx.language)
+
+def _handle_delivered_not_received(ctx: CaseContext, order: dict[str, Any]) -> dict[str, Any]:
+    try:
+        load_policy(ctx, ("escalation",))
+    except PolicyError as exc:
+        return _policy_failure(ctx, exc)
+
+    order_id = str(order.get("order_id", ""))
+    delivered_on = str(order.get("delivered_on") or "")
+    summary = f"Order {order_id} was marked delivered"
+    if delivered_on:
+        summary += f" on {delivered_on}"
+    summary += " but the customer reports not receiving it."
+
+    intent = Intent(language=ctx.language, current_text=ctx.current_text)
+    decision = decisions.decide_escalation(intent, summary, None)
+    return _execute_write_reply(
+        ctx,
+        decision,
+        lambda c, d, r: reply_module.delivered_not_received_reply(order, c.language),
+    )
+
+
+# --- Privacy and escalation --------------------------------------------------
+
+def _handle_privacy(ctx: CaseContext, intent: Intent) -> dict[str, Any]:
+    if intent.primary_intent != "privacy_with_own_order" or not intent.order_id:
+        return reply_module.privacy_refusal(ctx.language)
+
+    order, ownership = ctx.get_owned_order(intent.order_id)
+    if ownership == "timeout":
+        return reply_module.busy(ctx.language)
+    if ownership != "owned" or order is None:
+        return reply_module.privacy_refusal(ctx.language)
+
+    return reply_module.tracking_with_privacy_reply(order, ctx.language)
+
+
+def _handle_escalation(ctx: CaseContext, intent: Intent) -> dict[str, Any]:
+    topics = ["escalation"]
+    if intent.address_change_requested:
+        topics.append("shipping")
+    if intent.account_change_requested or intent.personal_data_request:
+        topics.append("privacy")
 
     try:
-        policy = load_policy(ctx, (topic,))
-        if topic == "returns":
-            policy.require_returns()
-        else:
-            policy.require_refunds()
+        load_policy(ctx, topics)
     except PolicyError as exc:
-        if TIME_LIMIT_ERROR in str(exc):
-            return reply_module.busy(ctx.language)
-        return _safe_fallback(ctx.language)
+        return _policy_failure(ctx, exc)
 
-    return reply_module.policy_reply(topic, policy.raw[topic], ctx.language)
+    summary = str(ctx.current_text or "").strip()[:1000]
+    if not summary:
+        return reply_module.escalation_unavailable_reply(ctx.language)
+
+    decision = decisions.decide_escalation(intent, summary, None)
+    return _execute_write_reply(
+        ctx, decision, lambda c, d, r: reply_module.escalation_reply(c.language)
+    )
 
 
 def _handle_own_profile(ctx: CaseContext, intent: Intent) -> dict[str, Any]:
@@ -171,9 +276,12 @@ def _handle_own_profile(ctx: CaseContext, intent: Intent) -> dict[str, Any]:
     return reply_module.own_profile_reply(customer, intent.profile_fields, ctx.language)
 
 
+# --- Informational handlers --------------------------------------------------
+
 def _handle_policy_question(ctx: CaseContext, intent: Intent) -> dict[str, Any]:
     topic = intent.policy_topic
-    if not topic or topic not in {"cancellation", "returns", "refunds", "privacy", "shipping", "escalation"}:
+    allowed = {"cancellation", "returns", "refunds", "privacy", "shipping", "escalation"}
+    if not topic or topic not in allowed:
         return reply_module.make_response(
             "Which policy would you like me to explain: cancellation, returns, refunds, shipping, privacy, or escalation?",
             language=ctx.language,
@@ -182,17 +290,9 @@ def _handle_policy_question(ctx: CaseContext, intent: Intent) -> dict[str, Any]:
     if topic in {"cancellation", "returns", "refunds"}:
         try:
             policy = load_policy(ctx, (topic,))
-            if topic == "cancellation":
-                policy.require_cancellation()
-            elif topic == "returns":
-                policy.require_returns()
-            else:
-                policy.require_refunds()
             text = policy.raw[topic]
         except PolicyError as exc:
-            if TIME_LIMIT_ERROR in str(exc):
-                return reply_module.busy(ctx.language)
-            return _safe_fallback(ctx.language)
+            return _policy_failure(ctx, exc)
     else:
         text, error = ctx.get_policy_text(topic)
         if error == TIME_LIMIT_ERROR:
@@ -223,6 +323,320 @@ def _handle_faq(ctx: CaseContext, intent: Intent) -> dict[str, Any]:
     if not answer:
         return _safe_fallback(ctx.language)
     return reply_module.make_response(answer, language=ctx.language)
+
+
+# --- Product advice ----------------------------------------------------------
+
+def _handle_product_advice(ctx: CaseContext, intent: Intent) -> dict[str, Any]:
+    owned_products: dict[str, dict[str, Any]] = {}
+    compat: dict[str, Any] | None = None
+
+    if intent.compat_device:
+        found = _find_owned_product(ctx, intent.compat_device)
+        if found is not None:
+            product_id = str(found.get("product_id", ""))
+            if product_id:
+                owned_products[product_id] = found
+            compat = decisions.compatible_specs(intent.compat_device, found)
+
+    args: dict[str, Any] = {"query": _build_product_query(intent, compat)}
+    category = _product_category(intent, compat)
+    if category is not None:
+        args["category"] = category
+    if intent.product_max_price is not None:
+        args["max_price"] = intent.product_max_price
+
+    outcome = ctx.call_tool("search_products", args)
+    if not outcome.ok:
+        if outcome.error == TIME_LIMIT_ERROR:
+            return reply_module.busy(ctx.language)
+        return _safe_fallback(ctx.language)
+
+    result = outcome.result
+    if not isinstance(result, dict) or not isinstance(result.get("results"), list):
+        return _safe_fallback(ctx.language)
+
+    candidates: list[dict[str, Any]] = []
+    for summary in result["results"][:8]:
+        if not isinstance(summary, dict):
+            continue
+        product_id = str(summary.get("product_id", ""))
+        product = owned_products.get(product_id)
+        if product is None:
+            detail, status = ctx.get_product(product_id)
+            if status == "timeout":
+                return reply_module.busy(ctx.language)
+            if status != "ok" or detail is None:
+                continue
+            product = dict(detail)
+            product["in_stock"] = bool(summary.get("in_stock", product.get("stock", 0)))
+            owned_products[product_id] = product
+
+        if not decisions.product_matches(product, intent, compat):
+            continue
+        if not _extra_product_filter(product, intent):
+            continue
+        candidates.append(product)
+
+    if not candidates:
+        return reply_module.product_clarification(ctx.language)
+
+    chosen = decisions.rank_products(candidates)
+    if not chosen:
+        return reply_module.product_clarification(ctx.language)
+
+    return reply_module.product_reply(chosen, ctx.language)
+
+
+def _product_category(intent: Intent, compat: dict[str, Any] | None = None) -> str | None:
+    """Map a customer-named product type to the catalogue's exact category id."""
+
+    hint = str(intent.item_hint or "").strip().lower()
+    if hint in {"earbuds", "headphones", "power bank", "laptop"}:
+        return {
+            "earbuds": "earbuds",
+            "headphones": "headphones",
+            "power bank": "power-banks",
+            "laptop": "laptops",
+        }[hint]
+    if hint in {"charger", "kettle", "blender"}:
+        return "phone-accessories" if hint == "charger" else "kitchen"
+    if hint == "fan":
+        return "home"
+    if hint == "speaker":
+        return "speakers"
+    if hint == "watch":
+        return "smartwatches"
+    if hint == "bag" and compat and compat.get("device") == "laptop":
+        return "laptop-accessories"
+    return None
+
+
+def _build_product_query(intent: Intent, compat: dict[str, Any] | None = None) -> str:
+    """Build a narrow search query from verified customer constraints only."""
+
+    parts: list[str] = []
+    if intent.item_hint:
+        parts.append(intent.item_hint)
+    if intent.compat_device:
+        parts.append(intent.compat_device)
+    if intent.product_specs.get("noise_cancelling"):
+        parts.extend(("noise", "cancelling", "anc"))
+    if intent.product_specs.get("rechargeable"):
+        parts.append("rechargeable")
+    if intent.product_specs.get("water_resistant"):
+        parts.extend(("water", "resistant"))
+    if "baraf" in str(intent.current_text or "").lower() or "ice" in str(intent.current_text or "").lower():
+        parts.append("ice")
+    if compat and compat.get("device") == "phone" and compat.get("connector"):
+        parts.append(str(compat["connector"]).lower())
+
+    seen: list[str] = []
+    for part in parts:
+        token = str(part).strip().lower()
+        if token and token not in seen:
+            seen.append(token)
+    return " ".join(seen) or "product"
+
+
+def _extra_product_filter(product: dict[str, Any], intent: Intent) -> bool:
+    text_value = str(intent.current_text or "").lower()
+    if intent.item_hint == "power bank" and "laptop" in text_value:
+        evidence = " ".join(
+            str(value)
+            for value in (
+                product.get("name"),
+                product.get("description"),
+                " ".join(product.get("tags") or []),
+                " ".join(str(key) for key in (product.get("specs") or {})),
+            )
+            if value
+        ).lower()
+        if "laptop" not in evidence:
+            return False
+        try:
+            return float((product.get("specs") or {}).get("output_w", 0)) > 0
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
+def _find_owned_product(ctx: CaseContext, device: str) -> dict[str, Any] | None:
+    orders, status = ctx.list_owned_orders()
+    if status != "ok":
+        return None
+
+    for summary in orders[:3]:
+        order_id = str(summary.get("order_id", ""))
+        if not order_id:
+            continue
+        order, ownership = ctx.get_owned_order(order_id)
+        if ownership != "owned" or order is None:
+            continue
+        for item in (order.get("items") or [])[:4]:
+            if not isinstance(item, dict):
+                continue
+            product_id = str(item.get("product_id", ""))
+            if not product_id:
+                continue
+            product, product_status = ctx.get_product(product_id)
+            if product_status != "ok" or product is None:
+                continue
+            haystack = " ".join(
+                str(value)
+                for value in (
+                    product.get("name"),
+                    product.get("category"),
+                    product.get("description"),
+                    " ".join(product.get("tags") or []),
+                )
+                if value
+            ).lower()
+            if device in haystack:
+                return product
+    return None
+
+
+# --- Shared helpers ----------------------------------------------------------
+
+def _resolve_owned_order(
+    ctx: CaseContext,
+    intent: Intent,
+    *,
+    hint: str | None = None,
+) -> tuple[dict[str, Any] | None, str]:
+    if intent.order_id:
+        return ctx.get_owned_order(intent.order_id)
+
+    orders, status = ctx.list_owned_orders()
+    if status == "timeout":
+        return None, "timeout"
+    if status != "ok":
+        return None, "error"
+
+    wanted = str(hint or intent.item_hint or "").lower()
+    candidates = list(orders)
+    product_cache: dict[str, dict[str, Any] | None] = {}
+    if wanted:
+        by_name = [
+            order for order in candidates
+            if _summary_matches_hint(ctx, order, wanted, product_cache)
+        ]
+        if by_name:
+            candidates = by_name
+        else:
+            detailed: list[dict[str, Any]] = []
+            for summary in candidates:
+                order_id = str(summary.get("order_id", ""))
+                if not order_id:
+                    continue
+                full_order, ownership = ctx.get_owned_order(order_id)
+                if ownership != "owned" or full_order is None:
+                    continue
+                if _summary_matches_hint(ctx, full_order, wanted, product_cache):
+                    detailed.append(full_order)
+            if detailed:
+                candidates = detailed
+
+    active = [
+        order for order in candidates
+        if str(order.get("status", "")).strip().lower() != "delivered"
+        and not order.get("delivered_on")
+    ]
+    if active:
+        candidates = active
+
+    if intent.cancel_last and candidates:
+        candidates = sorted(
+            candidates,
+            key=lambda order: str(order.get("placed_on", "")),
+            reverse=True,
+        )[:1]
+    if len(candidates) != 1:
+        return None, "clarify"
+
+    order_id = str(candidates[0].get("order_id", ""))
+    if not order_id:
+        return None, "clarify"
+    return ctx.get_owned_order(order_id)
+
+
+def _summary_matches_hint(
+    ctx: CaseContext,
+    order: dict[str, Any],
+    hint: str,
+    cache: dict[str, dict[str, Any] | None],
+) -> bool:
+    haystacks: list[str] = []
+    items = order.get("items") or []
+    haystacks.extend(str(name) for name in items if isinstance(name, str))
+
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        names = [str(item.get("name", ""))]
+        product_id = str(item.get("product_id", ""))
+        if product_id:
+            if product_id not in cache:
+                product, product_status = ctx.get_product(product_id)
+                cache[product_id] = product if product_status == "ok" else None
+            product = cache[product_id]
+            if product is not None:
+                names.extend((
+                    str(product.get("name", "")),
+                    str(product.get("category", "")),
+                    str(product.get("description", "")),
+                    " ".join(str(tag) for tag in (product.get("tags") or [])),
+                ))
+        haystacks.append(" ".join(name for name in names if name))
+
+    for haystack in haystacks:
+        value = haystack.lower()
+        if hint in value or any(word in value for word in hint.split()):
+            return True
+    return False
+
+
+def _load_order_products(ctx: CaseContext, order: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    products: dict[str, dict[str, Any]] = {}
+    for item in (order.get("items") or [])[:6]:
+        if not isinstance(item, dict):
+            continue
+        product_id = str(item.get("product_id", ""))
+        if not product_id or product_id in products:
+            continue
+        product, status = ctx.get_product(product_id)
+        if status == "ok" and product is not None:
+            products[product_id] = product
+    return products
+
+
+def _execute_write_reply(
+    ctx: CaseContext,
+    decision: Decision,
+    success_reply: Any,
+) -> dict[str, Any]:
+    result = actions.execute(ctx, decision)
+    if result.ok:
+        return success_reply(ctx, decision, result)
+
+    error = str(result.error or "")
+    if TIME_LIMIT_ERROR in error or "exhausted" in error.lower():
+        return reply_module.busy(ctx.language)
+    if "already escalated" in error.lower():
+        return reply_module.escalation_reply(ctx.language)
+    return _safe_fallback(ctx.language)
+
+
+def _policy_failure(ctx: CaseContext, exc: PolicyError) -> dict[str, Any]:
+    if TIME_LIMIT_ERROR in str(exc):
+        return reply_module.busy(ctx.language)
+    return _safe_fallback(ctx.language)
+
+
+def is_roman(language: str) -> bool:
+    value = str(language or "").lower()
+    return "ur" in value or "urdu" in value
 
 
 def _safe_fallback(language: str) -> dict[str, Any]:

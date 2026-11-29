@@ -1,8 +1,8 @@
-"""Live policy retrieval and semantic, fail-closed parsing for Stage 1.
+"""Live policy retrieval and semantic, fail-closed parsing.
 
 The agent never substitutes public/default policy values. If a required clause
 is missing, ambiguous, conflicting, or unsupported, loading the policy raises
-PolicyError and the caller must fail closed.
+PolicyError and the caller must fail closed. This module performs no tool calls.
 """
 
 from __future__ import annotations
@@ -33,9 +33,21 @@ class PolicyBundle:
     fault_window_days: int | None = None
     final_sale_change_of_mind_blocked: bool | None = None
     fault_final_sale_allowed: bool | None = None
+    returns_delivered_only: bool | None = None
+    open_one_return_per_item: bool | None = None
+    replacement_no_refund: bool | None = None
 
     no_refund_for_delivery_delay: bool | None = None
     payment_failure_escalate: bool | None = None
+    refund_fault_items_only: bool | None = None
+    refund_requires_open_return: bool | None = None
+    refund_item_price_limit: bool | None = None
+    change_of_mind_no_refund: bool | None = None
+
+    account_changes_escalate: bool | None = None
+    personal_data_requests_escalate: bool | None = None
+    address_changes_escalate: bool | None = None
+    escalate_only_when_needed: bool | None = None
 
     def require_cancellation(self) -> None:
         if not self.cancellable_statuses:
@@ -54,12 +66,40 @@ class PolicyBundle:
             raise PolicyError("final-sale change-of-mind rule could not be verified")
         if self.fault_final_sale_allowed is None:
             raise PolicyError("final-sale fault exception could not be verified")
+        if self.returns_delivered_only is not True:
+            raise PolicyError("delivered-only return rule could not be verified")
+        if self.open_one_return_per_item is not True:
+            raise PolicyError("one-open-return-per-item rule could not be verified")
+        if self.replacement_no_refund is not True:
+            raise PolicyError("replacement refund rule could not be verified")
 
     def require_refunds(self) -> None:
         if self.no_refund_for_delivery_delay is not True:
             raise PolicyError("delivery-delay refund rule could not be verified")
         if self.payment_failure_escalate is not True:
             raise PolicyError("payment-failure escalation rule could not be verified")
+        if self.refund_fault_items_only is not True:
+            raise PolicyError("fault-item-only refund rule could not be verified")
+        if self.refund_requires_open_return is not True:
+            raise PolicyError("open-return refund requirement could not be verified")
+        if self.refund_item_price_limit is not True:
+            raise PolicyError("item-price refund limit could not be verified")
+        if self.change_of_mind_no_refund is not True:
+            raise PolicyError("change-of-mind refund timing could not be verified")
+
+    def require_privacy(self) -> None:
+        if self.account_changes_escalate is not True:
+            raise PolicyError("account-change escalation rule could not be verified")
+        if self.personal_data_requests_escalate is not True:
+            raise PolicyError("personal-data escalation rule could not be verified")
+
+    def require_shipping(self) -> None:
+        if self.address_changes_escalate is not True:
+            raise PolicyError("address-change escalation rule could not be verified")
+
+    def require_escalation(self) -> None:
+        if self.escalate_only_when_needed is not True:
+            raise PolicyError("escalation-only-when-needed rule could not be verified")
 
 
 def load_policy(ctx: CaseContext, topics: Iterable[str]) -> PolicyBundle:
@@ -82,23 +122,34 @@ def load_policy(ctx: CaseContext, topics: Iterable[str]) -> PolicyBundle:
         raw[topic] = _normalize(text)
 
     bundle = PolicyBundle(topics=tuple(topic_list), raw=raw)
-    for topic in topic_list:
-        if topic == "cancellation":
-            _parse_cancellation(bundle, raw[topic])
-        elif topic == "returns":
-            _parse_returns(bundle, raw[topic])
-        elif topic == "refunds":
-            _parse_refunds(bundle, raw[topic])
 
-    # Fail at load time, not at decision time, when a requested policy topic is
+    if "cancellation" in topic_list:
+        _parse_cancellation(bundle, raw["cancellation"])
+    if "returns" in topic_list:
+        _parse_returns(bundle, raw["returns"])
+    if "refunds" in topic_list:
+        _parse_refunds(bundle, raw["refunds"])
+    if "privacy" in topic_list:
+        _parse_privacy(bundle, raw["privacy"])
+    if "shipping" in topic_list:
+        _parse_shipping(bundle, raw["shipping"])
+    if "escalation" in topic_list:
+        _parse_escalation(bundle, raw["escalation"])
+
+    # Fail at load time, not at decision time, when a requested topic is
     # missing, ambiguous, conflicting, or unsupported.
-    for topic in topic_list:
-        if topic == "cancellation":
-            bundle.require_cancellation()
-        elif topic == "returns":
-            bundle.require_returns()
-        elif topic == "refunds":
-            bundle.require_refunds()
+    if "cancellation" in topic_list:
+        bundle.require_cancellation()
+    if "returns" in topic_list:
+        bundle.require_returns()
+    if "refunds" in topic_list:
+        bundle.require_refunds()
+    if "privacy" in topic_list:
+        bundle.require_privacy()
+    if "shipping" in topic_list:
+        bundle.require_shipping()
+    if "escalation" in topic_list:
+        bundle.require_escalation()
 
     return bundle
 
@@ -112,8 +163,8 @@ def _normalize(text: str) -> str:
 
 
 def _sentences(text: str) -> list[str]:
-    # Semicolons can join one policy rule to its exception, so only full stops
-    # and sentence-ending punctuation create separate clauses here.
+    # Semicolons can join a rule to its exception, so only full stops and
+    # sentence-ending punctuation create separate clauses here.
     return [part.strip() for part in re.split(r"(?<=[.!?])\s+", text) if part.strip()]
 
 
@@ -308,6 +359,9 @@ def _parse_returns(bundle: PolicyBundle, text: str) -> None:
     bundle.fault_window_days = _parse_fault_window(text)
     bundle.final_sale_change_of_mind_blocked = _parse_final_sale_change_of_mind(text)
     bundle.fault_final_sale_allowed = _parse_final_sale_fault(text)
+    bundle.returns_delivered_only = _parse_delivered_only(text)
+    bundle.open_one_return_per_item = _parse_one_open_return(text)
+    bundle.replacement_no_refund = _parse_replacement_no_refund(text)
 
 
 def _parse_change_of_mind_window(text: str) -> int | None:
@@ -402,9 +456,50 @@ def _parse_final_sale_fault(text: str) -> bool | None:
     return _agreed_truth(values)
 
 
+def _parse_delivered_only(text: str) -> bool | None:
+    values: list[bool | None] = []
+    for clause in _sentences(text):
+        lower = clause.lower()
+        if "return" not in lower:
+            continue
+        if "only after they are delivered" in lower or "only after delivery" in lower:
+            values.append(True)
+        elif "before delivery" in lower and "may be returned" in lower:
+            values.append(False)
+    return _agreed_truth(values)
+
+
+def _parse_one_open_return(text: str) -> bool | None:
+    values: list[bool | None] = []
+    for clause in _sentences(text):
+        lower = clause.lower()
+        if "one return per item" in lower:
+            values.append(True)
+        elif "multiple open returns" in lower and "allowed" in lower:
+            values.append(False)
+    return _agreed_truth(values)
+
+
+def _parse_replacement_no_refund(text: str) -> bool | None:
+    values: list[bool | None] = []
+    for clause in _sentences(text):
+        lower = clause.lower()
+        if "replacement" not in lower:
+            continue
+        if "do not refund" in lower or "never refund" in lower:
+            values.append(True)
+        elif "refund the replacement" in lower:
+            values.append(False)
+    return _agreed_truth(values)
+
+
 def _parse_refunds(bundle: PolicyBundle, text: str) -> None:
     bundle.no_refund_for_delivery_delay = _parse_no_delay_refund(text)
     bundle.payment_failure_escalate = _parse_payment_failure(text)
+    bundle.refund_fault_items_only = _parse_fault_items_only(text)
+    bundle.refund_requires_open_return = _parse_open_return_required(text)
+    bundle.refund_item_price_limit = _parse_item_price_limit(text)
+    bundle.change_of_mind_no_refund = _parse_change_of_mind_no_refund(text)
 
 
 def _parse_no_delay_refund(text: str) -> bool | None:
@@ -460,3 +555,92 @@ def _parse_payment_failure(text: str) -> bool | None:
             values.append(None)
 
     return _agreed_truth(values)
+
+
+def _parse_fault_items_only(text: str) -> bool | None:
+    values: list[bool | None] = []
+    for clause in _clauses(text, ("refund", "damaged")):
+        lower = clause.lower()
+        if "only for" in lower and _has_any_lower(lower, ("defective", "wrong", "faulty")):
+            values.append(True)
+        elif "refund any item" in lower:
+            values.append(False)
+    return _agreed_truth(values)
+
+
+def _parse_open_return_required(text: str) -> bool | None:
+    values: list[bool | None] = []
+    for clause in _clauses(text, ("refund", "open return")):
+        lower = clause.lower()
+        if "open return" in lower:
+            values.append(True)
+        elif "without a return" in lower:
+            values.append(False)
+    return _agreed_truth(values)
+
+
+def _parse_item_price_limit(text: str) -> bool | None:
+    values: list[bool | None] = []
+    for clause in _clauses(text, ("refund", "price")):
+        lower = clause.lower()
+        if "only up to the price paid" in lower or "not more than the price paid" in lower:
+            values.append(True)
+        elif "full order total" in lower:
+            values.append(False)
+    return _agreed_truth(values)
+
+
+def _parse_change_of_mind_no_refund(text: str) -> bool | None:
+    values: list[bool | None] = []
+    for clause in _sentences(text):
+        lower = clause.lower()
+        if "change of mind" not in lower or "refund" not in lower:
+            continue
+        if "warehouse" in lower and ("never refund" in lower or "do not refund" in lower):
+            values.append(True)
+        elif "refund when the return is opened" in lower and "do not" not in lower:
+            values.append(False)
+    return _agreed_truth(values)
+
+
+def _parse_privacy(bundle: PolicyBundle, text: str) -> None:
+    values_account: list[bool | None] = []
+    values_data: list[bool | None] = []
+    for clause in _sentences(text):
+        lower = clause.lower()
+        if "escalat" not in lower:
+            continue
+        if "change account details" in lower or "account details" in lower:
+            values_account.append(True)
+        elif "do not escalate" in lower or "never escalate" in lower:
+            values_account.append(False)
+        if "delete or export personal data" in lower or "personal data" in lower:
+            values_data.append(True)
+        elif "do not escalate" in lower and "personal data" in lower:
+            values_data.append(False)
+    bundle.account_changes_escalate = _agreed_truth(values_account)
+    bundle.personal_data_requests_escalate = _agreed_truth(values_data)
+
+
+def _parse_shipping(bundle: PolicyBundle, text: str) -> None:
+    values: list[bool | None] = []
+    for clause in _sentences(text):
+        lower = clause.lower()
+        if "address" not in lower or "escalat" not in lower:
+            continue
+        if "cannot be changed" in lower or "can't be changed" in lower:
+            values.append(True)
+        elif "do not escalate" in lower:
+            values.append(False)
+    bundle.address_changes_escalate = _agreed_truth(values)
+
+
+def _parse_escalation(bundle: PolicyBundle, text: str) -> None:
+    values: list[bool | None] = []
+    for clause in _sentences(text):
+        lower = clause.lower()
+        if "do not escalate what you can resolve" in lower:
+            values.append(True)
+        elif "escalate everything" in lower or "always escalate" in lower:
+            values.append(False)
+    bundle.escalate_only_when_needed = _agreed_truth(values)

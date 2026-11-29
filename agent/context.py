@@ -1,13 +1,15 @@
-"""Stage 1 context, safe tool access, and process-local tool accounting.
+"""Stage 2 context, safe tool access, and process-local budget accounting.
 
-This module is part of the judged agent. It never calls write tools in Stage 1.
+Read tools are available normally. Write tools are reachable only through an
+explicit, audited write action started by agent.actions; they stay blocked
+everywhere else, including on process restart or unknown tool usage.
 """
 
 from __future__ import annotations
 
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 WRITE_TOOLS = {
@@ -20,16 +22,22 @@ WRITE_TOOLS = {
 TOOL_LIMIT_PER_CASE = 15
 TOOL_LIMIT_ERROR = "tool call limit reached for this case; reply now"
 
-# Stage 1 reserve: the competition allows 60 seconds per message, but the
-# framework's tools can block for up to 30 seconds each. This budget leaves time
-# for a final validated reply and never interrupts a tool already in flight.
+# The competition allows 60 seconds per message. Tools can block for up to 30
+# seconds each, so this reserve leaves time for a final validated reply. It
+# cannot interrupt a synchronous call already in flight.
 MESSAGE_TIME_BUDGET_SECONDS = 50.0
 MIN_TOOL_TIME_SECONDS = 5.0
 TIME_LIMIT_ERROR = "execution time budget exhausted; reply now"
 
-# Order IDs are extracted from explicit order references or from a standalone
-# number that is validated against the verified customer's own orders. Plain
-# dates, years, prices, quantities, and phone numbers are not order IDs.
+# A compound return+refund is the only supported two-write action. All other
+# decisions may perform at most one write, and a case may perform at most two
+# writes in total.
+MAX_WRITES_PER_CASE = 2
+MAX_WRITES_PER_ACTION = 2
+
+# Order IDs come from explicit order references or from a standalone number
+# validated against the verified customer's own orders. Plain dates, years,
+# prices, quantities, and phone numbers are not order IDs.
 NUMBER_RE = re.compile(r"(?<!\d)(\d{4,8})(?![-/]\d)(?!\d)")
 ORDER_REF_RE = re.compile(
     r"\b(?:orders?\s*(?:number|no\.?|id)?|order)\s*(?:is|#|:|-)?\s*"
@@ -49,6 +57,10 @@ BARE_ORDER_ID_RE = re.compile(
 )
 
 
+class SecurityError(Exception):
+    """Raised when code tries to bypass the write-action gate."""
+
+
 @dataclass(frozen=True)
 class ToolOutcome:
     ok: bool
@@ -62,9 +74,7 @@ class BudgetLedger:
 
     The game owns the real case-wide counter. This ledger is only reliable when
     this process saw turn 1 for the same case and every call went through
-    CaseContext.call_tool().
-
-    Write reservations are intentionally absent: Stage 1 has no write path.
+    CaseContext.call_tool(). Writes are additionally gated on that reliability.
     """
 
     case_id: str
@@ -72,10 +82,18 @@ class BudgetLedger:
     used: int = 0
     last_turn: int = 0
     exhausted: bool = False
+    writes: int = 0
+    write_log: list[dict[str, Any]] = field(default_factory=list)
 
     def record_call(self) -> None:
         if self.reliable:
             self.used += 1
+
+    def record_write(self, name: str, ok: bool) -> None:
+        if not self.reliable:
+            return
+        self.writes += 1
+        self.write_log.append({"tool": name, "ok": bool(ok), "turn": self.last_turn})
 
 
 _LEDGER: BudgetLedger | None = None
@@ -106,10 +124,9 @@ def find_order_ids(text: str) -> list[str]:
     found: list[str] = []
 
     for match in ORDER_REF_RE.finditer(value):
-        candidates = [match.group(1)]
-        for candidate in candidates:
-            if candidate not in found:
-                found.append(candidate)
+        candidate = match.group(1)
+        if candidate not in found:
+            found.append(candidate)
 
     for match in ORDER_LIST_RE.finditer(value):
         for number in NUMBER_RE.finditer(match.group(0)):
@@ -124,14 +141,14 @@ def find_order_ids(text: str) -> list[str]:
 
 
 class CaseContext:
-    """All per-turn state needed by the Stage 1 deterministic agent."""
+    """All per-turn state needed by the Stage 2 policy-first agent."""
 
     def __init__(self, case: dict[str, Any], tools: Any, model: Any, *, allow_writes: bool = False):
         self.case = case or {}
         self.tools = tools
         self.allow_writes = bool(allow_writes)
         # The model argument is accepted to preserve the competition interface.
-        # Stage 1 never calls it and does not store it.
+        # Stage 2 still makes no model calls; all decisions are deterministic.
 
         self.case_id = str(self.case.get("case_id", ""))
         self.customer_id = str(self.case.get("customer_id", ""))
@@ -147,6 +164,10 @@ class CaseContext:
         self.deadline = time.monotonic() + MESSAGE_TIME_BUDGET_SECONDS
         self._owned_order_ids: set[str] | None = None
 
+        self.write_action_active = False
+        self.write_action_max = 0
+        self.write_armed = False
+
     def _current_customer_text(self) -> str:
         for msg in reversed(self.history):
             if isinstance(msg, dict) and msg.get("role") == "customer":
@@ -159,15 +180,14 @@ class CaseContext:
     def call_tool(self, name: str, args: dict[str, Any] | None = None) -> ToolOutcome:
         """Call tools.call() and normalize its actual response shape.
 
-        Stage 1 blocks all write tools regardless of ledger state. A deadline
-        check prevents starting a new tool call when there is not enough time
-        left to finish safely. It cannot interrupt a call already in flight.
+        Write tools stay blocked unless agent.actions has opened an audited
+        write action and armed this context for that one call.
         """
 
         args = args or {}
 
-        if name in WRITE_TOOLS and not self.allow_writes:
-            return ToolOutcome(False, None, f"write tool {name} is disabled in Stage 1")
+        if name in WRITE_TOOLS and not self.write_armed:
+            return ToolOutcome(False, None, "write tool is blocked outside an authorized write action")
 
         if self.ledger.exhausted:
             return ToolOutcome(False, None, "tool budget exhausted; reply now")
@@ -196,6 +216,49 @@ class CaseContext:
         if TOOL_LIMIT_ERROR.lower() in error.lower():
             self.ledger.exhausted = True
         return ToolOutcome(False, None, error)
+
+    def begin_write_action(self, max_writes: int = 1) -> None:
+        """Open the only gate through which a write tool may be called."""
+
+        if not self.allow_writes:
+            raise SecurityError("writes are not enabled for this agent")
+        if not self.ledger.reliable:
+            raise SecurityError("write authority is unavailable after a process restart")
+        if self.write_action_active:
+            raise SecurityError("a write action is already active")
+        if self.ledger.writes >= MAX_WRITES_PER_CASE:
+            raise SecurityError("the per-case write limit has been reached")
+
+        self.write_action_active = True
+        self.write_action_max = min(
+            max(1, int(max_writes)),
+            MAX_WRITES_PER_ACTION,
+            MAX_WRITES_PER_CASE - self.ledger.writes,
+        )
+
+    def end_write_action(self) -> None:
+        self.write_action_active = False
+        self.write_action_max = 0
+        self.write_armed = False
+
+    def call_write_tool(self, name: str, args: dict[str, Any] | None = None) -> ToolOutcome:
+        """Call a write tool only inside an active authorized write action."""
+
+        if name not in WRITE_TOOLS:
+            return ToolOutcome(False, None, f"not a write tool: {name}")
+        if not self.write_action_active:
+            return ToolOutcome(False, None, "no authorized write action is active")
+        if self.ledger.writes >= self.write_action_max:
+            return ToolOutcome(False, None, "write action limit reached; reply now")
+
+        self.write_armed = True
+        try:
+            outcome = self.call_tool(name, args)
+        finally:
+            self.write_armed = False
+
+        self.ledger.record_write(name, outcome.ok)
+        return outcome
 
     def get_policy_text(self, topic: str) -> tuple[str | None, str | None]:
         outcome = self.call_tool("get_policy", {"topic": topic})
@@ -243,6 +306,16 @@ class CaseContext:
             return None, "foreign"
 
         return customer, "owned"
+
+    def get_product(self, product_id: str) -> tuple[dict[str, Any] | None, str]:
+        outcome = self.call_tool("get_product", {"product_id": str(product_id)})
+        if not outcome.ok:
+            if outcome.error == TIME_LIMIT_ERROR:
+                return None, "timeout"
+            return None, "not_found"
+        if not isinstance(outcome.result, dict):
+            return None, "invalid"
+        return outcome.result, "ok"
 
     def list_owned_orders(self) -> tuple[list[dict[str, Any]], str]:
         outcome = self.call_tool("list_orders", {"customer_id": self.customer_id})

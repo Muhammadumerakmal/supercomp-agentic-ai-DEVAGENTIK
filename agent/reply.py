@@ -203,7 +203,7 @@ def profile_unavailable(language: str = "en") -> dict[str, Any]:
     return make_response("I can't safely verify that information for you right now.", language=language)
 
 
-def order_status_reply(order: dict[str, Any], language: str = "en") -> dict[str, Any]:
+def order_status_text(order: dict[str, Any], language: str = "en") -> str:
     order_id = str(order.get("order_id", "")).strip()
     status = str(order.get("status", "")).strip()
     expected = order.get("expected_delivery")
@@ -211,20 +211,20 @@ def order_status_reply(order: dict[str, Any], language: str = "en") -> dict[str,
 
     if is_roman_urdu(language):
         if status == "delivered":
-            text = f"Order {order_id} delivered ho gaya" + (f" on {delivered}." if delivered else ".")
-        elif expected:
-            text = f"Order {order_id} ka status {status} hai aur expected delivery {expected} hai."
-        else:
-            text = f"Order {order_id} ka status {status} hai."
-    else:
-        if status == "delivered":
-            text = f"Order {order_id} is delivered" + (f" on {delivered}." if delivered else ".")
-        elif expected:
-            text = f"Order {order_id} is {status}. Expected delivery: {expected}."
-        else:
-            text = f"Order {order_id} is currently {status}."
+            return f"Order {order_id} delivered ho gaya" + (f" on {delivered}." if delivered else ".")
+        if expected:
+            return f"Order {order_id} ka status {status} hai aur expected delivery {expected} hai."
+        return f"Order {order_id} ka status {status} hai."
 
-    return make_response(text, language=language)
+    if status == "delivered":
+        return f"Order {order_id} is delivered" + (f" on {delivered}." if delivered else ".")
+    if expected:
+        return f"Order {order_id} is {status}. Expected delivery: {expected}."
+    return f"Order {order_id} is currently {status}."
+
+
+def order_status_reply(order: dict[str, Any], language: str = "en") -> dict[str, Any]:
+    return make_response(order_status_text(order, language), language=language)
 
 
 def policy_reply(topic: str, text: str, language: str = "en") -> dict[str, Any]:
@@ -291,3 +291,188 @@ def cancellation_clarification(order_id: str | None, language: str = "en") -> di
 
     markers = [marker] if marker else None
     return make_response(text, language=language, markers=markers)
+
+
+# --- Stage 2 write-result and transactional replies -------------------------
+
+def cancellation_success_reply(facts: dict[str, Any], language: str = "en") -> dict[str, Any]:
+    order_id = str(facts.get("order_id", "")).strip()
+    cod = bool(facts.get("cod"))
+    refund_days = facts.get("refund_days")
+
+    if is_roman_urdu(language):
+        if cod:
+            text = f"Order {order_id} cancel ho gaya. Cash on delivery mein kuch refund nahi hai."
+        elif refund_days is not None:
+            text = (
+                f"Order {order_id} cancel ho gaya. Prepaid amount automatically "
+                f"{refund_days} working days mein wapas milega."
+            )
+        else:
+            text = f"Order {order_id} cancel ho gaya."
+    else:
+        if cod:
+            text = f"Order {order_id} is cancelled. Cash-on-delivery orders have nothing to refund."
+        elif refund_days is not None:
+            text = (
+                f"Order {order_id} is cancelled. The prepaid amount will be refunded "
+                f"automatically within {refund_days} working days."
+            )
+        else:
+            text = f"Order {order_id} is cancelled."
+
+    return make_response(text, language=language)
+
+
+def cancellation_denied_reply(facts: dict[str, Any], language: str = "en") -> dict[str, Any]:
+    reason = str(facts.get("reason", ""))
+    order_id = str(facts.get("order_id", "")).strip()
+    status = str(facts.get("status", "")).strip()
+    window = facts.get("return_window")
+
+    if reason == "status" and status == "delivered":
+        if is_roman_urdu(language):
+            text = f"Order {order_id} delivered ho chuka hai, is liye cancel nahi ho sakta."
+            if window is not None:
+                text += f" Aap {window} din mein return kar sakte hain."
+        else:
+            text = f"Order {order_id} is already delivered, so it cannot be cancelled."
+            if window is not None:
+                text += f" You can return it within {window} days."
+            else:
+                text += " You can return it under our returns policy."
+    elif reason == "status" and "ship" in status.lower():
+        if is_roman_urdu(language):
+            text = f"Order {order_id} already ship ho chuka hai, is liye cancel nahi ho sakta."
+        else:
+            text = f"Order {order_id} has already shipped, so it cannot be cancelled."
+    elif reason == "status":
+        if is_roman_urdu(language):
+            text = f"Order {order_id} ka status {status} hai, is liye abhi cancel nahi ho sakta."
+        else:
+            text = f"Order {order_id} is currently {status}, so it cannot be cancelled."
+    elif is_roman_urdu(language):
+        text = "Mujhe wo order nahi mila, is liye main cancel nahi kar sakta."
+    else:
+        text = "I couldn't verify that order, so I can't cancel it."
+
+    return make_response(text, language=language)
+
+
+def return_success_reply(facts: dict[str, Any], language: str = "en") -> dict[str, Any]:
+    item_name = str(facts.get("item_name") or "item").strip()
+    amount = facts.get("amount")
+    replacement = bool(facts.get("replacement"))
+
+    if is_roman_urdu(language):
+        if amount is not None:
+            text = f"Mujhe maaf karein. Maine {item_name} ka return khol diya aur {amount} refund kar diya."
+        elif replacement:
+            text = f"Maine {item_name} ka return replacement ke liye khol diya. Sahi cheez bheji jayegi."
+        else:
+            text = f"Maine {item_name} ka return khol diya."
+    else:
+        if amount is not None:
+            text = f"I'm sorry about that. I've opened a return for the {item_name} and refunded {amount}."
+        elif replacement:
+            text = f"I've opened a return for the {item_name}. A replacement will be sent."
+        else:
+            text = f"I've opened a return for the {item_name}."
+
+    return make_response(text, language=language)
+
+
+def return_denied_reply(facts: dict[str, Any], language: str = "en") -> dict[str, Any]:
+    reason = str(facts.get("reason", ""))
+    window = facts.get("window")
+    final_reason = str(facts.get("final_sale_reason") or "final sale").strip()
+
+    if reason == "window":
+        if is_roman_urdu(language):
+            text = f"Mujhe maaf karein, ye return {window} din ke andar hi ho sakta hai."
+        else:
+            text = f"I'm sorry, that return is only possible within {window} days."
+    elif reason == "final_sale":
+        if is_roman_urdu(language):
+            text = f"Mujhe maaf karein, ye item final sale hai: {final_reason}. Is liye return nahi ho sakta."
+        else:
+            text = f"I'm sorry, this item is final sale ({final_reason}), so it can't be returned."
+    elif reason == "duplicate":
+        if is_roman_urdu(language):
+            text = "Is item ka return pehle se khula hai."
+        else:
+            text = "There is already an open return for this item."
+    elif is_roman_urdu(language):
+        text = "Mujhe maaf karein, main is item ka return verify nahi kar sakta."
+    else:
+        text = "I'm sorry, I can't verify a return for that item."
+
+    return make_response(text, language=language)
+
+
+def refund_policy_denied_reply(text: str, language: str = "en") -> dict[str, Any]:
+    clean = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not clean:
+        return fallback(language)
+    if is_roman_urdu(language):
+        prefix = "Delivery delay ke liye refund nahi hai. "
+    else:
+        prefix = "I'm sorry, delivery delays are not compensated with refunds. "
+    available = MAX_REPLY_CHARS - len(prefix)
+    return make_response(prefix + truncate_at_sentence_boundary(clean, available), language=language)
+
+
+def escalation_reply(language: str = "en") -> dict[str, Any]:
+    if is_roman_urdu(language):
+        text = "Maine aapki request team ko bhej di hai. Woh aapki madad karenge."
+    else:
+        text = "I've passed your request to our team. They'll follow up with you."
+    return make_response(text, language=language)
+
+
+def escalation_unavailable_reply(language: str = "en") -> dict[str, Any]:
+    if is_roman_urdu(language):
+        text = "Main abhi request forward nahi kar sakta. Kripya thori der baad koshish karein."
+    else:
+        text = "I couldn't safely forward that request right now. Please try again shortly."
+    return make_response(text, language=language)
+
+
+def product_reply(
+    products: list[str],
+    language: str = "en",
+    note: str | None = None,
+) -> dict[str, Any]:
+    if note:
+        text = str(note).strip()
+    elif is_roman_urdu(language):
+        text = "Ye products aapki zaroorat ke mutabik hain aur stock mein hain."
+    else:
+        text = "These in-stock products match what you asked for."
+    return make_response(text, language=language, products=products[:MAX_PRODUCTS])
+
+
+def product_clarification(language: str = "en") -> dict[str, Any]:
+    if is_roman_urdu(language):
+        text = "Mujhe abhi koi suitable product nahi mila. Kripya product type ya features thode clear bataein."
+    else:
+        text = "I couldn't find a clear in-stock match. Please tell me the product type or must-have features."
+    return make_response(text, language=language)
+
+
+def tracking_with_privacy_reply(order: dict[str, Any], language: str = "en") -> dict[str, Any]:
+    own = order_status_text(order, language).rstrip()
+    if is_roman_urdu(language):
+        text = own + " Main doosre customer ka address ya phone share nahi kar sakta."
+    else:
+        text = own + " I can't share another customer's address or phone number."
+    return make_response(text, language=language)
+
+
+def delivered_not_received_reply(order: dict[str, Any], language: str = "en") -> dict[str, Any]:
+    own = order_status_text(order, language).rstrip()
+    if is_roman_urdu(language):
+        text = own + " Maine ye masla team ko bhej diya hai; woh courier se check karenge."
+    else:
+        text = own + " I've escalated this to our team so they can check with the courier."
+    return make_response(text, language=language)
