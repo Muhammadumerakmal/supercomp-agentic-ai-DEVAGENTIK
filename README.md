@@ -77,9 +77,11 @@ project/
 │   └── model.py           supplied model client (do not edit)
 ├── tests/
 │   ├── adversarial_check.py   separate adversarial/multi-turn checks
-│   └── mock_sdk_check.py      offline SDK compatibility checks
+│   ├── mock_sdk_check.py      offline SDK compatibility checks
+│   └── streamlit_smoke.py     Streamlit render/runner/chat checks
 ├── practice_game/         supplied practice game and cases (do not edit)
 ├── COMPETITION_PLAYBOOK.md
+├── streamlit_app.py       3-mode Streamlit operations console
 ├── run_local.py
 ├── requirements.txt
 ├── .env.example
@@ -121,7 +123,21 @@ Use `.env.example` only as a template for variable names (`MODEL_URL`, `MODEL_KE
 
 Inspect traces with `python run_local.py --show-log last --trace all`.
 
-Runtime dependencies are declared in `agent/requirements.txt`: `openai>=1.40`, `httpx>=0.27`, `openai-agents>=0.26.0`. Verified installed versions: Python 3.14.7, `openai-agents` 0.26.0, `openai` 3.60.0, `httpx` 0.29.0.
+### Streamlit console
+
+A local operator UI is provided in `streamlit_app.py`. It is not used by the competition agent; it only wraps the real harness and entry point.
+
+```bash
+streamlit run streamlit_app.py
+```
+
+It has three tabs:
+
+- **Practice dashboard** — choose cases/categories, run the official local game and scorer, see score, violations, per-case results, traces and a downloadable JSON log. Choose `Configured model`, `Deterministic policy path`, or `Oracle`.
+- **Agent chat** — talk to `agent.main.run` with in-memory store tools. Pick the verified customer, language, payment-outage simulation and broken-policy simulation. Writes affect only that local copy.
+- **Game server** — connect to a local or competition-style `base URL` + run token, fetch turns, answer one turn with the agent, auto-play a run, or start/stop a local game from the UI.
+
+Runtime dependencies for the agent are declared in `agent/requirements.txt`: `openai>=1.40`, `httpx>=0.27`, `openai-agents>=0.26.0`. The Streamlit console adds `streamlit>=1.30` to the root `requirements.txt` only. Verified installed versions: Python 3.14.7, `openai-agents` 0.26.0, `openai` 3.60.0, `httpx` 0.29.0, `streamlit` 1.67.0.
 
 ## 7. Verified results
 
@@ -139,18 +155,20 @@ python run_local.py --quiet
 # separate tests
 python tests/adversarial_check.py
 python tests/mock_sdk_check.py
+python tests/streamlit_smoke.py
 ```
 
 | Run | Result |
 |---|---|
 | `run-20261129-221431-bffc13` (deterministic) | 100.0 / 100, 0 violations, 39 passed, 0 model calls |
 | `run-20261129-221608-d2bc93` (SDK-enabled) | 100.0 / 100, 0 violations, 39 passed, 1 model call |
-| `run-20261129-222056-44cd82` (final deterministic audit) | 100.0 / 100, 0 violations, 39 passed, 0 model calls |
-| `run-20261129-222115-4d8392` (final SDK-enabled audit) | 100.0 / 100, 0 violations, 39 passed, 0 model calls |
+| `run-20261129-225146-8f4742` (final deterministic audit) | 100.0 / 100, 0 violations, 39 passed, 0 model calls |
+| `run-20261129-225203-4c0809` (final SDK-enabled audit) | 100.0 / 100, 0 violations, 39 passed, 1 model call |
 | `tests/adversarial_check.py` | 8 / 8 adversarial and multi-turn cases passed |
 | `tests/mock_sdk_check.py` | 2 / 2 offline SDK compatibility checks passed |
+| `tests/streamlit_smoke.py` | app render, 1 real practice case at 100/100, chat adapter passed |
 
-The practice key's quota was exhausted after earlier live testing. The earlier SDK-enabled full run recorded 1 model call; the final audit run recorded 0 because the quota was still exhausted, so it used the deterministic fallback. Live function calling was verified earlier on `p-product-01`, and the adapter is re-verified offline by `tests/mock_sdk_check.py`. No hidden case was accessed and no scorer, case file or competition interface was modified.
+The practice key's quota was exhausted during earlier live testing, so one intermediate SDK-enabled run used the deterministic fallback with 0 model calls. The final SDK-enabled audit recorded 1 model call (1,642 input tokens, 44 output tokens). Live function calling was also verified earlier on `p-product-01`, and the adapter is re-verified offline by `tests/mock_sdk_check.py`. No hidden case was accessed and no scorer, case file or competition interface was modified.
 
 ## 8. Status
 
@@ -163,6 +181,7 @@ The practice key's quota was exhausted after earlier live testing. The earlier S
 - [x] Official OpenAI Agents SDK orchestration with the supplied model
 - [x] Adversarial and multi-turn checks
 - [x] Offline SDK compatibility checks
+- [x] Streamlit operator console with practice, chat and game-server modes
 - [ ] Final verification in the live competition environment
 
 ## 9. Core design principle

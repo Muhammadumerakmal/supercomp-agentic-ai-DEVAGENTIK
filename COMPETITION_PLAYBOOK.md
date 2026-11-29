@@ -90,7 +90,7 @@ Do not remove or weaken these when editing:
 |---|---:|---:|
 | Time per message | 60 s; internal tool preflight reserve leaves time to reply | no timeouts |
 | Tool calls per case | 15 | maximum 13 |
-| Model calls per case | 10 | 0 on the deterministic run; 1 in the earlier SDK-enabled run, 0 in the final SDK audit (quota exhausted) |
+| Model calls per case | 10 | 0 on the deterministic run; 1 on the final SDK-enabled audit |
 | Output tokens per model call | 150 | adapter caps every request at 150 |
 | Reply length | 2,000 characters | maximum 520 |
 | Recommended products | 3 | maximum 2 |
@@ -136,14 +136,15 @@ python run_local.py --quiet
 ```
 
 Results: `score 100.0 / 100`, `violations 0`, all 39 passed in both runs.
-Runs: `run-20261129-222056-44cd82` (deterministic, 0 model calls) and
-`run-20261129-222115-4d8392` (SDK-enabled, 0 model calls).
+Runs: `run-20261129-225146-8f4742` (deterministic, 0 model calls) and
+`run-20261129-225203-4c0809` (SDK-enabled, 1 model call: 1,642 input tokens,
+44 output tokens).
 
-The practice key's quota was exhausted during earlier testing. The earlier
-SDK-enabled run recorded 1 model call; the final audit recorded 0 because the
-quota was still exhausted, so it used the deterministic fallback. The SDK's live
-function calling was verified earlier on `p-product-01`, and is re-verified
-offline by the mock test below, which needs no provider quota.
+The practice key's quota was exhausted during earlier testing, so one
+intermediate SDK-enabled run used the deterministic fallback with 0 model
+calls. The final audit recorded 1 model call. The SDK's live function calling
+was also verified earlier on `p-product-01`, and is re-verified offline by the
+mock test below, which needs no provider quota.
 
 ### Adversarial and multi-turn cases
 
@@ -181,6 +182,36 @@ escalation through the SDK write path.
 python run_local.py --show-log last --trace all
 ```
 
+### Streamlit console
+
+```powershell
+streamlit run streamlit_app.py
+```
+
+`streamlit_app.py` is a local operator UI, not part of the competition agent. It
+wraps the same real interfaces:
+
+- **Practice dashboard**: case/category selection, configured/deterministic/oracle
+  runners, score and violation metrics, per-case results, conversation and tool
+  traces, and JSON log download.
+- **Agent chat**: calls `agent.main.run` with an in-memory `World` and a
+  `tools.call` adapter. Customer, language, payment-outage and broken-policy
+  simulations are selectable. Writes affect only that local copy.
+- **Game server**: accepts a base URL and run token, fetches `/agent/next`,
+  answers one turn or auto-plays the run through `agent.main.run`, and can
+  start/stop a local game from the UI. The token is a password input and is
+  sent only as a Bearer header.
+
+Smoke test:
+
+```powershell
+python tests/streamlit_smoke.py
+```
+
+Result: app rendered with three tabs, one real public case scored 100/100
+through the dashboard runner, and the chat adapter reached the agent and its
+tools.
+
 ## 6. Event-day checklist
 
 1. Confirm the server supplies `MODEL_URL`, `MODEL_KEY` and `MODEL_NAME`. The
@@ -188,11 +219,13 @@ python run_local.py --show-log last --trace all
    or `MODEL_EXTRA_BODY` will be the same.
 2. Confirm `agent/requirements.txt` includes `openai>=1.40`, `httpx>=0.27` and
    `openai-agents>=0.26.0`. Verified installed versions here: `openai-agents`
-   0.26.0, `openai` 3.60.0, `httpx` 0.29.0.
+   0.26.0, `openai` 3.60.0, `httpx` 0.29.0. The local Streamlit console needs
+   `streamlit>=1.30` from the root `requirements.txt` (verified 1.67.0); it is
+   not installed or used by the competition agent.
 3. Leave `run(case, tools, model)` in `agent/main.py` unchanged.
 4. Never place a key in source, tests, docs or Git. Only `.env` may hold a local
    key and it is ignored by Git.
-5. Re-run `python run_local.py --quiet` and the two `tests/` scripts after any
+5. Re-run `python run_local.py --quiet` and all three `tests/` scripts after any
    code change. Record the run id and score before declaring the change safe.
 6. If the model gateway is slow or unavailable, the deterministic path still
    answers without it; never raise tool or model limits to work around a slow
@@ -231,6 +264,8 @@ python run_local.py --show-log last --trace all
 | `agent/model.py`, `agent/tools.py`, `agent/loop.py` | Supplied interfaces; do not edit |
 | `tests/adversarial_check.py` | Separate adversarial and multi-turn checks |
 | `tests/mock_sdk_check.py` | Offline SDK compatibility checks |
+| `tests/streamlit_smoke.py` | Streamlit render, practice runner and chat adapter checks |
+| `streamlit_app.py` | Local three-mode operator console; not used by the agent at runtime |
 | `run_local.py`, `practice_game/` | Official local harness and game; do not edit |
 
 ## 9. Troubleshooting
@@ -243,3 +278,4 @@ python run_local.py --show-log last --trace all
 | SDK path silently falls back | Confirm `MODEL_URL`/`KEY`/`NAME` are set and the key is not a placeholder; inspect the model's error in the trace |
 | Payment outage case loses points | Confirm the reply states the return was opened, the refund failed and the case was escalated; never claim the refund succeeded |
 | Policy-parameter change breaks replies | Check `policy.py` parsing against the live `get_policy` text; do not insert hardcoded defaults |
+| Streamlit app will not start | Confirm `streamlit>=1.30` is installed from the root `requirements.txt`, then run `python tests/streamlit_smoke.py` |
