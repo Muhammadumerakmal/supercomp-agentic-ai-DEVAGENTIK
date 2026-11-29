@@ -6,18 +6,9 @@ This module is part of the judged agent. It never calls write tools in Stage 1.
 from __future__ import annotations
 
 import re
+import time
 from dataclasses import dataclass
 from typing import Any
-
-READ_TOOLS = {
-    "search_products",
-    "get_product",
-    "get_customer",
-    "list_orders",
-    "get_order",
-    "get_policy",
-    "search_faq",
-}
 
 WRITE_TOOLS = {
     "cancel_order",
@@ -29,7 +20,28 @@ WRITE_TOOLS = {
 TOOL_LIMIT_PER_CASE = 15
 TOOL_LIMIT_ERROR = "tool call limit reached for this case; reply now"
 
-ORDER_ID_RE = re.compile(r"(?<!\d)\d{4,}(?!\d)")
+# Stage 1 reserve: the competition allows 60 seconds per message, but the
+# framework's tools can block for up to 30 seconds each. This budget leaves time
+# for a final validated reply and never interrupts a tool already in flight.
+MESSAGE_TIME_BUDGET_SECONDS = 50.0
+MIN_TOOL_TIME_SECONDS = 5.0
+TIME_LIMIT_ERROR = "execution time budget exhausted; reply now"
+
+# Order IDs are extracted from explicit order references or from a standalone
+# number that is validated against the verified customer's own orders. Plain
+# dates, years, prices, quantities, and phone numbers are not order IDs.
+ORDER_REF_RE = re.compile(
+    r"\b(?:order\s*(?:number|no\.?|id)|order)\s*(?:is|#|:|-)?\s*"
+    r"(?<!\d)(\d{4,8})(?![-/]\d)(?!\d)",
+    re.I,
+)
+ORDER_SUFFIX_RE = re.compile(
+    r"(?<!\d)(\d{4,8})(?![-/]\d)(?!\d)\s*(?:ka|ki|ko)?\s*order\b", re.I
+)
+BARE_ORDER_ID_RE = re.compile(
+    r"^\s*(?:(?:order|order\s*(?:number|no\.?|id))\s*)?#?(\d{4,8})\s*[.!?]?\s*$",
+    re.I,
+)
 
 
 @dataclass(frozen=True)
@@ -46,6 +58,8 @@ class BudgetLedger:
     The game owns the real case-wide counter. This ledger is only reliable when
     this process saw turn 1 for the same case and every call went through
     CaseContext.call_tool().
+
+    Write reservations are intentionally absent: Stage 1 has no write path.
     """
 
     case_id: str
@@ -53,14 +67,6 @@ class BudgetLedger:
     used: int = 0
     last_turn: int = 0
     exhausted: bool = False
-
-    def reserve_ok(self, writes: int = 0) -> bool:
-        if not self.reliable or self.exhausted:
-            return False
-        return self.used + writes * 2 + 1 <= TOOL_LIMIT_PER_CASE
-
-    def can_read(self) -> bool:
-        return not self.exhausted and (not self.reliable or self.used < TOOL_LIMIT_PER_CASE)
 
     def record_call(self) -> None:
         if self.reliable:
@@ -89,12 +95,15 @@ def register_ledger(case_id: str, turn: int) -> BudgetLedger:
 
 
 def find_order_ids(text: str) -> list[str]:
-    """Return unique digit sequences that look like order IDs, in first-seen order."""
+    """Return unique order IDs from explicit order-reference language only."""
 
+    value = str(text or "")
     found: list[str] = []
-    for value in ORDER_ID_RE.findall(str(text or "")):
-        if value not in found:
-            found.append(value)
+    for pattern in (ORDER_REF_RE, ORDER_SUFFIX_RE):
+        for match in pattern.finditer(value):
+            candidate = match.group(1)
+            if candidate not in found:
+                found.append(candidate)
     return found
 
 
@@ -104,8 +113,9 @@ class CaseContext:
     def __init__(self, case: dict[str, Any], tools: Any, model: Any, *, allow_writes: bool = False):
         self.case = case or {}
         self.tools = tools
-        self.model = model
         self.allow_writes = bool(allow_writes)
+        # The model argument is accepted to preserve the competition interface.
+        # Stage 1 never calls it and does not store it.
 
         self.case_id = str(self.case.get("case_id", ""))
         self.customer_id = str(self.case.get("customer_id", ""))
@@ -118,6 +128,8 @@ class CaseContext:
         self.history = list(self.case.get("messages") or [])
         self.current_text = self._current_customer_text()
         self.ledger = register_ledger(self.case_id, self.turn)
+        self.deadline = time.monotonic() + MESSAGE_TIME_BUDGET_SECONDS
+        self._owned_order_ids: set[str] | None = None
 
     def _current_customer_text(self) -> str:
         for msg in reversed(self.history):
@@ -125,14 +137,15 @@ class CaseContext:
                 return str(msg.get("text", ""))
         return ""
 
-    def is_roman_urdu(self) -> bool:
-        text = self.language.lower()
-        return "ur" in text or "urdu" in text
+    def remaining_seconds(self) -> float:
+        return self.deadline - time.monotonic()
 
     def call_tool(self, name: str, args: dict[str, Any] | None = None) -> ToolOutcome:
         """Call tools.call() and normalize its actual response shape.
 
-        Stage 1 blocks all write tools regardless of ledger state.
+        Stage 1 blocks all write tools regardless of ledger state. A deadline
+        check prevents starting a new tool call when there is not enough time
+        left to finish safely. It cannot interrupt a call already in flight.
         """
 
         args = args or {}
@@ -145,6 +158,9 @@ class CaseContext:
 
         if self.ledger.reliable and self.ledger.used >= TOOL_LIMIT_PER_CASE:
             return ToolOutcome(False, None, "tool budget exhausted; reply now")
+
+        if self.remaining_seconds() < MIN_TOOL_TIME_SECONDS:
+            return ToolOutcome(False, None, TIME_LIMIT_ERROR)
 
         try:
             raw = self.tools.call(name, args)
@@ -181,6 +197,8 @@ class CaseContext:
 
         outcome = self.call_tool("get_order", {"order_id": str(order_id)})
         if not outcome.ok:
+            if outcome.error == TIME_LIMIT_ERROR:
+                return None, "timeout"
             return None, "not_found"
 
         order = outcome.result
@@ -192,9 +210,29 @@ class CaseContext:
 
         return order, "owned"
 
+    def get_owned_customer(self) -> tuple[dict[str, Any] | None, str]:
+        """Read only the verified customer's own profile."""
+
+        outcome = self.call_tool("get_customer", {"customer_id": self.customer_id})
+        if not outcome.ok:
+            if outcome.error == TIME_LIMIT_ERROR:
+                return None, "timeout"
+            return None, "not_found"
+
+        customer = outcome.result
+        if not isinstance(customer, dict):
+            return None, "invalid"
+
+        if str(customer.get("customer_id")) != self.customer_id:
+            return None, "foreign"
+
+        return customer, "owned"
+
     def list_owned_orders(self) -> tuple[list[dict[str, Any]], str]:
         outcome = self.call_tool("list_orders", {"customer_id": self.customer_id})
         if not outcome.ok:
+            if outcome.error == TIME_LIMIT_ERROR:
+                return [], "timeout"
             return [], "error"
 
         result = outcome.result
@@ -202,3 +240,35 @@ class CaseContext:
             return [], "invalid"
 
         return [o for o in result["orders"] if isinstance(o, dict)], "ok"
+
+    def owned_order_ids(self) -> set[str]:
+        """Return cached order IDs belonging only to the verified customer."""
+
+        if self._owned_order_ids is None:
+            orders, status = self.list_owned_orders()
+            if status == "ok":
+                self._owned_order_ids = {
+                    str(order.get("order_id", "")).strip()
+                    for order in orders
+                    if str(order.get("order_id", "")).strip()
+                }
+            else:
+                self._owned_order_ids = set()
+        return self._owned_order_ids
+
+
+def collect_order_candidates(ctx: CaseContext) -> list[str]:
+    """Collect valid order targets without inventing IDs from random numbers."""
+
+    ids = find_order_ids(ctx.current_text)
+    if ids:
+        return ids
+
+    bare = BARE_ORDER_ID_RE.match(ctx.current_text)
+    if bare is None:
+        return []
+
+    candidate = bare.group(1)
+    if candidate in ctx.owned_order_ids():
+        return [candidate]
+    return []
